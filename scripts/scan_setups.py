@@ -2,9 +2,9 @@
 scripts/scan_setups.py
 
 Scans an ENTIRE historical CSV for every occurrence of the swing setup:
-  confirmed swing leg -> 3-candle retracement into discount/premium ->
-  confirmation candle -> entry at next open -> SL beyond nearest S/R ->
-  TP at 1:2 R.
+  confirmed swing leg and structure -> EMA/Fibonacci location ->
+  two-or-more candle pullback and swing retest -> engulfing confirmation ->
+  next-open entry -> structural SL and 1:2 R target.
 
 For every match, it also plays the trade forward bar-by-bar to see whether
 SL or TP was hit first (or neither, within a time-stop window), and prints
@@ -28,7 +28,7 @@ from quant.data import load_newApp_csv
 from quant.swings import detect_swings
 from quant.fibonacci import fib_levels, zone
 from quant.levels import find_levels, atr
-from quant.patterns import three_candle_retracement, is_confirmation
+from quant.patterns import retracement_run, is_confirmation
 from quant.config import load_config
 
 
@@ -59,6 +59,39 @@ def leg_confirmed_by(swings_list, cutoff_idx):
                 "end_idx": last["idx"],
             }
     return None
+
+
+def latest_two_swing_prices(swings_list, cutoff_idx, kind):
+    """Return the latest and previous swing prices of one kind known at cutoff."""
+    known = [
+        swing["price"] for swing in swings_list
+        if swing["idx"] <= cutoff_idx and swing["kind"] == kind
+    ]
+    if len(known) < 2:
+        return None
+    return known[-1], known[-2]
+
+
+def has_swing_structure(swings_list, cutoff_idx, direction):
+    """Require higher highs/lows for buys or lower highs/lows for sells."""
+    highs = latest_two_swing_prices(swings_list, cutoff_idx, "high")
+    lows = latest_two_swing_prices(swings_list, cutoff_idx, "low")
+    if highs is None or lows is None:
+        return False
+    latest_high, previous_high = highs
+    latest_low, previous_low = lows
+    if direction == "buy":
+        return latest_high > previous_high and latest_low > previous_low
+    return latest_high < previous_high and latest_low < previous_low
+
+
+def pullback_retests_level(direction, pullback_extreme, level, tolerance):
+    """Require a near-test of the prior swing level without crossing it."""
+    if pullback_extreme is None or level is None:
+        return False
+    if direction == "buy":
+        return level <= pullback_extreme <= level + tolerance
+    return level - tolerance <= pullback_extreme <= level
 
 
 def simulate_outcome(df, entry_idx, entry, stop, target, direction, max_bars=60,
@@ -128,6 +161,10 @@ def main():
     parser.add_argument("--sl-buffer-atr", type=float, default=0.25)
     parser.add_argument("--sl-tolerance-atr", type=float, default=0.15,
                          help="Support/resistance clustering tolerance, in ATR multiples")
+    parser.add_argument("--retest-tolerance-atr", type=float, default=0.15,
+                        help="Maximum distance from the prior swing level, in ATR multiples")
+    parser.add_argument("--ema-period", type=int, default=50)
+    parser.add_argument("--min-retracement-candles", type=int, default=2)
     parser.add_argument("--rr-target", type=float, default=2.0, help="Reward:risk multiple for TP")
     parser.add_argument("--max-hold-bars", type=int, default=60)
     parser.add_argument("--slippage-price", type=float, default=0.0,
@@ -146,6 +183,8 @@ def main():
         key_map = {  # yaml key -> argparse dest
             "swing_n": "swing_n", "sl_buffer_atr": "sl_buffer_atr",
             "sl_tolerance_atr": "sl_tolerance_atr", "rr_target": "rr_target",
+            "retest_tolerance_atr": "retest_tolerance_atr", "ema_period": "ema_period",
+            "min_retracement_candles": "min_retracement_candles",
             "max_hold_bars": "max_hold_bars", "slippage_price": "slippage_price",
             "fee_pct": "fee_pct",
         }
@@ -153,6 +192,12 @@ def main():
         parser.set_defaults(**defaults)
 
     args = parser.parse_args()
+    if args.ema_period < 1:
+        parser.error("--ema-period must be at least 1")
+    if args.min_retracement_candles < 1:
+        parser.error("--min-retracement-candles must be at least 1")
+    if args.retest_tolerance_atr < 0:
+        parser.error("--retest-tolerance-atr must be non-negative")
 
     df = load_newApp_csv(args.file)
     if args.start_date:
@@ -161,6 +206,7 @@ def main():
         df = df[df.index <= pd.Timestamp(args.end_date, tz="UTC")]
     df = detect_swings(df, n=args.swing_n)
     atr_series = atr(df)
+    ema_series = df["close"].ewm(span=args.ema_period, adjust=False).mean()
 
     swings_list = []
     for i, (ts, row) in enumerate(df.iterrows()):
@@ -179,9 +225,31 @@ def main():
         direction = "buy" if leg["direction"] == "up" else "sell"
         want_retracement_kind = "bearish" if direction == "buy" else "bullish"
 
-        if not three_candle_retracement(df, c, want_retracement_kind):
+        retracement_count, pullback_extreme = retracement_run(
+            df, c, want_retracement_kind
+        )
+        if retracement_count < args.min_retracement_candles:
             continue
         if not is_confirmation(df, c, direction):
+            continue
+        if not has_swing_structure(swings_list, cutoff, direction):
+            continue
+        ema_value = ema_series.iloc[c]
+        if direction == "buy" and df["close"].iloc[c] >= ema_value:
+            continue
+        if direction == "sell" and df["close"].iloc[c] <= ema_value:
+            continue
+
+        current_atr = atr_series.iloc[c] if pd.notna(atr_series.iloc[c]) else df["close"].iloc[:c+1].std() * 0.01
+        swing_kind = "low" if direction == "buy" else "high"
+        prior_swings = latest_two_swing_prices(swings_list, cutoff, swing_kind)
+        prior_swing_level = prior_swings[0] if prior_swings is not None else None
+        if not pullback_retests_level(
+            direction,
+            pullback_extreme,
+            prior_swing_level,
+            current_atr * args.retest_tolerance_atr,
+        ):
             continue
 
         levels = fib_levels(leg)
@@ -192,7 +260,6 @@ def main():
         entry_idx = c + 1
         entry = df.iloc[entry_idx]["open"]
         sr_levels = levels_known_at(df, c, args.swing_n, args.sl_tolerance_atr)
-        current_atr = atr_series.iloc[c] if pd.notna(atr_series.iloc[c]) else df["close"].iloc[:c+1].std() * 0.01
 
         if direction == "buy":
             supports = [l["price"] for l in sr_levels if l["kind"] == "support" and l["price"] < entry]

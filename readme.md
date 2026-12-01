@@ -6,9 +6,10 @@ Bitstamp candles.
 
 > **Research only.** This project is not financial advice or a trading
 > recommendation. Historical backtests do not predict future results. The
-> current out-of-sample portfolio result is negative, the sample is small,
-> and spread/slippage assumptions are estimates. Do not use these results as
-> a reason to trade real money.
+> original-rule out-of-sample portfolio result is negative, and the revised
+> filter variant has no out-of-sample signals in the available data. Spread
+> and slippage assumptions are estimates. Do not use these results as a
+> reason to trade real money.
 
 ## What the project does
 
@@ -35,8 +36,37 @@ paper-trading checklist.
 | `scripts/backtest_portfolio.py` | Run portfolio and spread-sensitivity scenarios |
 | `config/base.yaml` | Current GBP/USD 4-hour strategy and cost settings |
 | `config/TEMPLATE.yaml` | Starting point for a separate market/timeframe config |
+| `strategies/gbpusd_swing_fib.pine` | TradingView Pine v6 strategy with entry, stop, and target plots |
 | `tests/` | Regression tests for data, look-ahead behavior, outcomes, and portfolio logic |
 | `research/paper_trading_playbook.md` | Methodology, current reference results, and limitations |
+
+## TradingView companion strategy
+
+Open `strategies/gbpusd_swing_fib.pine` in TradingView's Pine Editor and add
+it to a GBP/USD 4-hour chart. Signals are evaluated after confirmation-bar
+close and market entries are modeled on the next bar; the chart displays the
+filled entry, structural stop, and 2R target. The defaults follow the current
+research rules, including a 1% estimated risk budget, 1-pip full spread for
+position sizing, 0.0002 price-unit slippage per fill, and 0.02% commission
+per side. The current version also requires higher highs/higher lows for
+longs (lower highs/lower lows for shorts), a confirmation close below EMA 50
+for longs and above EMA 50 for shorts, at least two consecutive pullback
+candles, and a retest of the previous swing level without breaking it.
+These requested filters are experimental; the checked-in reference CSVs
+were generated before they were added. Re-run the scanner before comparing
+performance. The spread assumption affects sizing only; it is not deducted
+from Strategy Tester P&L. Tester fills use 20 ticks of slippage and 0.02%
+commission; 20 ticks equals 0.0002 only when the chart's minimum tick is
+0.00001. Check the symbol's tick size and adjust the strategy properties for
+the feed.
+
+This is a research companion, not a validated or automated live-trading
+system. TradingView's fill model, pivot tie handling, entry-gap sizing, and
+same-bar stop/target sequencing can differ from the Python simulator. The
+filtered variant produced only one historical signal and none in the
+2024–2026 holdout in the available data, which is not enough evidence to
+judge it; review
+`research/paper_trading_playbook.md` before interpreting results.
 
 ## Requirements and setup
 
@@ -57,7 +87,7 @@ Run the test suite:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-The current expected result is **24 passed, 2 xfailed**. The expected failures
+The current expected result is **28 passed, 2 xfailed**. The expected failures
 are documented in their tests; an `xfail` is not a passing validation of the
 underlying behavior.
 
@@ -79,10 +109,11 @@ ordering, duplicate timestamps, and gaps. The loader reports data issues and
 does not invent missing bars. When testing a new period, use a combined file
 with enough earlier history to calculate indicators and confirm swings.
 
-## Reproduce the reference analysis
+## Run the current filter-variant analysis
 
-The commands below use the checked-in GBP/USD configuration and a local
-TradingView export. Change the data filename only if yours differs.
+The commands below use the revised GBP/USD filter rules and a local
+TradingView export. The checked-in reference CSVs and baseline metrics
+predate these filters. Change the data filename only if yours differs.
 
 ### 1. Scan setups
 
@@ -90,13 +121,17 @@ TradingView export. Change the data filename only if yours differs.
 .\.venv\Scripts\python.exe scripts\scan_setups.py `
   --config config\base.yaml `
   --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" `
-  --out research\after_time_stop.csv
+  --out research\after_filter_variant.csv
 ```
 
-This writes a setup/outcome log. In the current configuration the scan uses
-a 0.75 ATR stop buffer, 2:1 target-to-risk, a 60-bar time-stop, 0.0002
-adverse slippage per fill, and 0.02% commission per side. A time-stop exits
-at the 60th bar's close; a setup without enough later bars remains open.
+This writes a setup/outcome log. The current filters require higher highs
+and lows for longs (lower highs and lows for shorts), confirmation below
+EMA 50 for longs / above it for shorts, at least two consecutive pullback
+candles, and a swing retest that does not break the prior level. The scan
+also uses a 0.75 ATR stop buffer, a 2:1 target-to-risk ratio, a 60-bar
+time-stop, 0.0002 adverse slippage per fill, and 0.02% commission per side.
+A time-stop exits at the 60th bar's close; a setup without enough later bars
+remains open.
 
 ### 2. Run portfolio and spread scenarios
 
@@ -104,8 +139,8 @@ at the 60th bar's close; a setup without enough later bars remains open.
 .\.venv\Scripts\python.exe scripts\backtest_portfolio.py `
   --config config\base.yaml `
   --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" `
-  --setups research\after_time_stop.csv `
-  --out-dir research\portfolio\reference `
+  --setups research\after_filter_variant.csv `
+  --out-dir research\portfolio\filter_variant `
   --scenario-name full
 ```
 
@@ -113,7 +148,7 @@ By default this runs 0.5-, 1-, and 2-pip full-spread scenarios. The portfolio
 defaults are a $10,000 starting account, 1% target risk per trade, a 1%
 aggregate open-risk cap, and position sizes rounded down to 1,000 GBP units.
 Output files are written beneath
-`research\portfolio\reference\full\`:
+`research\portfolio\filter_variant\full\`:
 
 - `sensitivity_summary.csv` — one row per spread scenario.
 - `trades_*.csv` — accepted/rejected trades, fills, outcomes, and P&L.
@@ -134,8 +169,8 @@ if it is being treated as a holdout.
 .\.venv\Scripts\python.exe scripts\backtest_portfolio.py `
   --config config\base.yaml `
   --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" `
-  --setups research\after_time_stop.csv `
-  --out-dir research\portfolio\reference `
+  --setups research\after_filter_variant.csv `
+  --out-dir research\portfolio\filter_variant `
   --scenario-name dev_2020_2023 `
   --signal-start-date 2020-06-01 `
   --signal-end-date 2023-12-31 `
@@ -144,8 +179,8 @@ if it is being treated as a holdout.
 .\.venv\Scripts\python.exe scripts\backtest_portfolio.py `
   --config config\base.yaml `
   --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" `
-  --setups research\after_time_stop.csv `
-  --out-dir research\portfolio\reference `
+  --setups research\after_filter_variant.csv `
+  --out-dir research\portfolio\filter_variant `
   --scenario-name oos_2024_2026 `
   --signal-start-date 2024-01-01 `
   --signal-end-date 2026-09-02 `

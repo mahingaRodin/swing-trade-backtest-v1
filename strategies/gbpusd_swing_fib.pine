@@ -1,0 +1,265 @@
+//@version=6
+strategy(
+     "GBP/USD 4H Swing Fib Retracement (Research)",
+     overlay=true,
+     initial_capital=10000,
+     currency=currency.USD,
+     default_qty_type=strategy.fixed,
+     default_qty_value=1000,
+     pyramiding=0,
+     commission_type=strategy.commission.percent,
+     commission_value=0.02,
+     slippage=20,
+     process_orders_on_close=false,
+     calc_on_order_fills=true,
+     max_bars_back=500
+)
+
+int swingBars = input.int(5, "Swing confirmation bars", minval=1)
+int atrLength = input.int(14, "ATR length", minval=1)
+int emaPeriod = input.int(50, "EMA filter period", minval=1)
+float stopBufferAtr = input.float(0.75, "Stop buffer (ATR)", minval=0.0, step=0.05)
+float targetR = input.float(2.0, "Target (R multiple)", minval=0.1, step=0.1)
+float levelToleranceAtr = input.float(0.15, "S/R clustering tolerance (ATR)", minval=0.0, step=0.01)
+float retestToleranceAtr = input.float(0.15, "Swing retest tolerance (ATR)", minval=0.0, step=0.01)
+int maxHoldBars = input.int(60, "Time stop (bars)", minval=1)
+float riskPercent = input.float(1.0, "Estimated account risk per trade (%)", minval=0.01, maxval=100.0, step=0.1)
+float spreadPips = input.float(1.0, "Full spread used for sizing (pips)", minval=0.0, step=0.1)
+float pipSize = input.float(0.0001, "Pip size (GBP/USD)", minval=0.000001, step=0.00001)
+float slippagePricePerFill = input.float(0.0002, "Slippage estimate per fill (price)", minval=0.0, step=0.0001)
+float commissionPercentPerSide = input.float(0.02, "Commission estimate per side (%)", minval=0.0, step=0.001)
+int minUnits = input.int(1000, "Minimum position size (GBP units)", minval=1)
+int unitIncrement = input.int(1000, "Position size increment (GBP units)", minval=1)
+bool showFibMid = input.bool(true, "Show latest confirmed leg 50%")
+
+const int MAX_STORED_SWINGS = 6000
+const float DOJI_BODY_FRACTION = 0.1
+
+var array<float> swingPrices = array.new_float()
+var array<int> swingKinds = array.new_int()
+var int lastHighPivotBar = na
+var int lastLowPivotBar = na
+
+var float pendingStopBase = na
+var float pendingAtr = na
+var int pendingDirection = 0
+var float activeStop = na
+var float activeTarget = na
+var int entryBar = na
+
+f_is_bearish(int _offset) =>
+    float barRange = high[_offset] - low[_offset]
+    barRange > 0 and close[_offset] < open[_offset] and math.abs(close[_offset] - open[_offset]) >= barRange * DOJI_BODY_FRACTION
+
+f_is_bullish(int _offset) =>
+    float barRange = high[_offset] - low[_offset]
+    barRange > 0 and close[_offset] > open[_offset] and math.abs(close[_offset] - open[_offset]) >= barRange * DOJI_BODY_FRACTION
+
+f_bearish_run_low() =>
+    float runLow = na
+    for offset = 1 to 500
+        if f_is_bearish(offset)
+            runLow := na(runLow) ? low[offset] : math.min(runLow, low[offset])
+        else
+            break
+    runLow
+
+f_bullish_run_high() =>
+    float runHigh = na
+    for offset = 1 to 500
+        if f_is_bullish(offset)
+            runHigh := na(runHigh) ? high[offset] : math.max(runHigh, high[offset])
+        else
+            break
+    runHigh
+
+f_nearest_cluster(array<float> _prices, array<int> _kinds, int _kind, float _tolerance, float _reference, bool _below) =>
+    array<float> sortedPrices = array.new_float()
+    if array.size(_prices) > 0
+        for idx = 0 to array.size(_prices) - 1
+            if array.get(_kinds, idx) == _kind
+                array.push(sortedPrices, array.get(_prices, idx))
+
+    float nearestLevel = na
+    if array.size(sortedPrices) > 0
+        array.sort(sortedPrices, order.ascending)
+        int idx = 0
+        int size = array.size(sortedPrices)
+        while idx < size
+            float clusterSum = array.get(sortedPrices, idx)
+            float clusterLast = clusterSum
+            int clusterCount = 1
+            idx += 1
+            while idx < size and array.get(sortedPrices, idx) - clusterLast <= _tolerance
+                clusterLast := array.get(sortedPrices, idx)
+                clusterSum += clusterLast
+                clusterCount += 1
+                idx += 1
+
+            float clusterPrice = clusterSum / clusterCount
+            bool isCandidate = _below ? clusterPrice < _reference : clusterPrice > _reference
+            if clusterCount >= 2 and isCandidate
+                if na(nearestLevel) or (_below ? clusterPrice > nearestLevel : clusterPrice < nearestLevel)
+                    nearestLevel := clusterPrice
+    nearestLevel
+
+float pivotHigh = ta.pivothigh(high, swingBars, swingBars)
+float pivotLow = ta.pivotlow(low, swingBars, swingBars)
+
+if not na(pivotHigh)
+    int pivotBar = bar_index - swingBars
+    if na(lastHighPivotBar) or pivotBar > lastHighPivotBar
+        array.push(swingPrices, pivotHigh)
+        array.push(swingKinds, 1)
+        lastHighPivotBar := pivotBar
+
+if not na(pivotLow)
+    int pivotBar = bar_index - swingBars
+    if na(lastLowPivotBar) or pivotBar > lastLowPivotBar
+        array.push(swingPrices, pivotLow)
+        array.push(swingKinds, -1)
+        lastLowPivotBar := pivotBar
+
+if array.size(swingPrices) > MAX_STORED_SWINGS
+    array.shift(swingPrices)
+    array.shift(swingKinds)
+
+int legDirection = 0
+float legStart = na
+float legEnd = na
+int swingCount = array.size(swingPrices)
+if swingCount >= 2
+    int latestKind = array.get(swingKinds, swingCount - 1)
+    float latestPrice = array.get(swingPrices, swingCount - 1)
+    for idx = swingCount - 2 to 0
+        if array.get(swingKinds, idx) != latestKind
+            legDirection := latestKind == 1 ? 1 : -1
+            legStart := array.get(swingPrices, idx)
+            legEnd := latestPrice
+            break
+
+float latestSwingHigh = na
+float previousSwingHigh = na
+float latestSwingLow = na
+float previousSwingLow = na
+if swingCount > 0
+    for idx = swingCount - 1 to 0
+        int kind = array.get(swingKinds, idx)
+        float price = array.get(swingPrices, idx)
+        if kind == 1
+            if na(latestSwingHigh)
+                latestSwingHigh := price
+            else if na(previousSwingHigh)
+                previousSwingHigh := price
+        else
+            if na(latestSwingLow)
+                latestSwingLow := price
+            else if na(previousSwingLow)
+                previousSwingLow := price
+        if not na(previousSwingHigh) and not na(previousSwingLow)
+            break
+
+float legMidpoint = not na(legStart) and not na(legEnd) ? (legStart + legEnd) / 2.0 : na
+float atrValue = ta.sma(ta.tr(true), atrLength)
+float ema50 = ta.ema(close, emaPeriod)
+bool bullishStructure = not na(latestSwingHigh) and not na(previousSwingHigh) and not na(latestSwingLow) and not na(previousSwingLow) and latestSwingHigh > previousSwingHigh and latestSwingLow > previousSwingLow
+bool bearishStructure = not na(latestSwingHigh) and not na(previousSwingHigh) and not na(latestSwingLow) and not na(previousSwingLow) and latestSwingHigh < previousSwingHigh and latestSwingLow < previousSwingLow
+
+bool twoBearish = f_is_bearish(1) and f_is_bearish(2)
+bool twoBullish = f_is_bullish(1) and f_is_bullish(2)
+bool bullishEngulfing = close > open and open <= close[1] and close >= open[1]
+bool bearishEngulfing = close < open and open >= close[1] and close <= open[1]
+
+bool longCandidate = barstate.isconfirmed and legDirection == 1 and bullishStructure and close < ema50 and not na(legMidpoint) and not na(atrValue) and twoBearish and bullishEngulfing and close[1] < legMidpoint
+bool shortCandidate = barstate.isconfirmed and legDirection == -1 and bearishStructure and close > ema50 and not na(legMidpoint) and not na(atrValue) and twoBullish and bearishEngulfing and close[1] > legMidpoint
+
+float longPullbackLow = na
+float shortPullbackHigh = na
+if longCandidate
+    longPullbackLow := f_bearish_run_low()
+if shortCandidate
+    shortPullbackHigh := f_bullish_run_high()
+
+float retestTolerance = atrValue * retestToleranceAtr
+bool longRetest = not na(latestSwingLow) and not na(longPullbackLow) and longPullbackLow >= latestSwingLow and longPullbackLow <= latestSwingLow + retestTolerance
+bool shortRetest = not na(latestSwingHigh) and not na(shortPullbackHigh) and shortPullbackHigh <= latestSwingHigh and shortPullbackHigh >= latestSwingHigh - retestTolerance
+bool longSetup = longCandidate and longRetest
+bool shortSetup = shortCandidate and shortRetest
+
+float supportLevel = na
+float resistanceLevel = na
+if longSetup
+    supportLevel := f_nearest_cluster(swingPrices, swingKinds, -1, atrValue * levelToleranceAtr, close, true)
+if shortSetup
+    resistanceLevel := f_nearest_cluster(swingPrices, swingKinds, 1, atrValue * levelToleranceAtr, close, false)
+
+float estimatedLongStop = not na(supportLevel) ? supportLevel - atrValue * stopBufferAtr : na
+float estimatedShortStop = not na(resistanceLevel) ? resistanceLevel + atrValue * stopBufferAtr : na
+float longRiskDistance = not na(estimatedLongStop) ? close - estimatedLongStop : na
+float shortRiskDistance = not na(estimatedShortStop) ? estimatedShortStop - close : na
+float estimatedRoundTripCost = spreadPips * pipSize + 2.0 * slippagePricePerFill + 2.0 * close * commissionPercentPerSide / 100.0
+float riskBudget = strategy.equity * riskPercent / 100.0
+float longQtyRaw = not na(longRiskDistance) and longRiskDistance > 0 ? riskBudget / (longRiskDistance + estimatedRoundTripCost) : 0.0
+float shortQtyRaw = not na(shortRiskDistance) and shortRiskDistance > 0 ? riskBudget / (shortRiskDistance + estimatedRoundTripCost) : 0.0
+float longQty = math.floor(longQtyRaw / unitIncrement) * unitIncrement
+float shortQty = math.floor(shortQtyRaw / unitIncrement) * unitIncrement
+
+bool flat = strategy.position_size == 0
+bool longSignal = flat and longSetup and not na(supportLevel) and longRiskDistance > syminfo.mintick and longQty >= minUnits
+bool shortSignal = flat and shortSetup and not na(resistanceLevel) and shortRiskDistance > syminfo.mintick and shortQty >= minUnits
+
+if strategy.position_size == 0
+    activeStop := na
+    activeTarget := na
+    entryBar := na
+
+if longSignal
+    pendingStopBase := supportLevel
+    pendingAtr := atrValue
+    pendingDirection := 1
+    strategy.entry("Long", strategy.long, qty=longQty, comment="Swing Fib long")
+
+if shortSignal
+    pendingStopBase := resistanceLevel
+    pendingAtr := atrValue
+    pendingDirection := -1
+    strategy.entry("Short", strategy.short, qty=shortQty, comment="Swing Fib short")
+
+if strategy.position_size > 0 and na(activeStop) and pendingDirection == 1 and not na(pendingStopBase) and not na(pendingAtr)
+    float structuralStop = pendingStopBase - pendingAtr * stopBufferAtr
+    float actualRisk = strategy.position_avg_price - structuralStop
+    if actualRisk > syminfo.mintick
+        activeStop := structuralStop
+        activeTarget := strategy.position_avg_price + targetR * actualRisk
+        entryBar := bar_index
+    else
+        strategy.close("Long", comment="Invalid stop after entry gap", immediately=true)
+
+if strategy.position_size < 0 and na(activeStop) and pendingDirection == -1 and not na(pendingStopBase) and not na(pendingAtr)
+    float structuralStop = pendingStopBase + pendingAtr * stopBufferAtr
+    float actualRisk = structuralStop - strategy.position_avg_price
+    if actualRisk > syminfo.mintick
+        activeStop := structuralStop
+        activeTarget := strategy.position_avg_price - targetR * actualRisk
+        entryBar := bar_index
+    else
+        strategy.close("Short", comment="Invalid stop after entry gap", immediately=true)
+
+if strategy.position_size > 0 and not na(activeStop) and not na(activeTarget)
+    strategy.exit("Long SL/TP", from_entry="Long", stop=activeStop, limit=activeTarget, comment_loss="Stop loss", comment_profit="Take profit")
+    if barstate.isconfirmed and not na(entryBar) and bar_index - entryBar >= maxHoldBars - 1
+        strategy.close("Long", comment="Time stop", immediately=true)
+
+if strategy.position_size < 0 and not na(activeStop) and not na(activeTarget)
+    strategy.exit("Short SL/TP", from_entry="Short", stop=activeStop, limit=activeTarget, comment_loss="Stop loss", comment_profit="Take profit")
+    if barstate.isconfirmed and not na(entryBar) and bar_index - entryBar >= maxHoldBars - 1
+        strategy.close("Short", comment="Time stop", immediately=true)
+
+plot(showFibMid ? legMidpoint : na, "Latest confirmed leg 50%", color=color.new(color.yellow, 15), linewidth=1, style=plot.style_linebr)
+plot(ema50, "EMA 50 filter", color=color.new(color.orange, 0), linewidth=1)
+plot(strategy.position_size != 0 ? strategy.position_avg_price : na, "Filled entry", color=color.new(color.blue, 0), linewidth=1, style=plot.style_linebr)
+plot(strategy.position_size != 0 ? activeStop : na, "Stop loss", color=color.new(color.red, 0), linewidth=2, style=plot.style_linebr)
+plot(strategy.position_size != 0 ? activeTarget : na, "Take profit", color=color.new(color.green, 0), linewidth=2, style=plot.style_linebr)
+
+plotshape(longSignal, title="Long setup", style=shape.labelup, location=location.belowbar, color=color.new(color.green, 0), text="LONG", textcolor=color.white, size=size.tiny)
+plotshape(shortSignal, title="Short setup", style=shape.labeldown, location=location.abovebar, color=color.new(color.red, 0), text="SHORT", textcolor=color.white, size=size.tiny)

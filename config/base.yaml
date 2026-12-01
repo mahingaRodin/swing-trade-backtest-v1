@@ -14,6 +14,9 @@
 # re-run the dev/out-of-sample validation before trusting it.
 
 swing_n: 5              # bars each side required to confirm a swing high/low
+ema_period: 50           # confirmation close must be below EMA for buys, above for sells
+min_retracement_candles: 2 # minimum consecutive opposing candles before confirmation
+retest_tolerance_atr: 0.15 # retest band around the prior confirmed swing; breaches are rejected
 sl_buffer_atr: 0.75      # stop-loss sits this many ATR(14) beyond the support/resistance level
 rr_target: 2.0           # take-profit distance, as a multiple of risk (1:2)
 sl_tolerance_atr: 0.15   # support/resistance clustering tolerance, in ATR multiples

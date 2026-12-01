@@ -2,11 +2,9 @@
 quant/patterns.py
 
 Candle-level pattern rules: bearish/bullish classification, doji exclusion,
-the 3-candle retracement run, and the engulfing confirmation candle.
+the consecutive retracement run, and the engulfing confirmation candle.
 
-These implement rules #7 and #8 from the spec precisely -- see the doc for
-the reasoning. Change the constants here (not scattered in scripts) if you
-want to test alternative definitions.
+Retracement runs stop at the first doji or candle in the other direction.
 """
 
 from __future__ import annotations
@@ -25,19 +23,22 @@ def candle_kind(o: float, c: float, h: float, l: float) -> str:
     return "bullish" if c > o else "bearish"
 
 
-def three_candle_retracement(df: pd.DataFrame, idx: int, want_kind: str) -> bool:
-    """
-    True if the 3 bars immediately BEFORE idx (idx-3, idx-2, idx-1) are all
-    `want_kind` ('bearish' for a buy-setup retracement, 'bullish' for a sell).
-    Any doji in that window breaks the run -- no ambiguity allowed in.
-    """
-    if idx - 3 < 0:
-        return False
-    for j in range(idx - 3, idx):
+def retracement_run(
+    df: pd.DataFrame, idx: int, want_kind: str
+) -> tuple[int, float | None]:
+    """Return the consecutive pre-confirmation run length and its extreme."""
+    count = 0
+    extreme = None
+    for j in range(idx - 1, -1, -1):
         row = df.iloc[j]
         if candle_kind(row["open"], row["close"], row["high"], row["low"]) != want_kind:
-            return False
-    return True
+            break
+        count += 1
+        price = row["low"] if want_kind == "bearish" else row["high"]
+        extreme = price if extreme is None else (
+            min(extreme, price) if want_kind == "bearish" else max(extreme, price)
+        )
+    return count, extreme
 
 
 def is_confirmation(df: pd.DataFrame, idx: int, direction: str) -> bool:

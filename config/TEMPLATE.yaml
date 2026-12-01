@@ -15,6 +15,9 @@
 #   to slippage on one fill, in that market's own price units.
 
 swing_n: 5
+ema_period: 50
+min_retracement_candles: 2
+retest_tolerance_atr: 0.15
 sl_buffer_atr: 0.75
 rr_target: 2.0
 sl_tolerance_atr: 0.15

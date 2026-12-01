@@ -7,10 +7,13 @@ not use it with real money.
 
 ---
 
-## Corrected portfolio rerun
+## Corrected baseline rerun (before the requested filters)
 
-Results from the current 51-setup signal log, using the 1-pip spread case
-from `scripts/backtest_portfolio.py`:
+These results use the earlier three-candle/latest-leg setup rules. They do
+not include the EMA, higher-high/higher-low structure, two-or-more-candle,
+or swing-retest filters now in `config/base.yaml`. Existing portfolio CSVs
+are baseline artifacts, not results for the current filter variant. Results
+use the 1-pip spread case from `scripts/backtest_portfolio.py`:
 
 | Period | Setups | Accepted / closed | Positive trades | Net expectancy | Profit factor | Return on $10,000 | Max drawdown |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -41,42 +44,62 @@ cannot use later prices.
 
 ---
 
+## Requested filter revision: initial experiment
+
+The revised rules were scanned on the same GBP/USD 4H data. They produced one
+setup, on 2022-11-09, and no setups in the 2024–2026 out-of-sample period.
+The single 1-pip portfolio trade closed at +1.7445 net R / +$156.54. A
+one-trade development result and empty holdout are far too little evidence
+to assess the filters or claim improvement; this variant remains
+experimental.
+
+---
+
 ## The rules, exactly as coded
 
-**1. Direction filter.** Only trade in the direction of the most recent
-confirmed swing leg (bullish leg → buy setups only; bearish leg → sell
-setups only). A swing is "confirmed" once 5 bars have closed on both
-sides of it (`swing_n = 5`).
+**1. Direction and structure.** Trade in the direction of the latest
+confirmed swing leg and require the latest two confirmed swing highs and
+lows to form higher highs and higher lows for buys, or lower highs and lower
+lows for sells. A swing is confirmed once 5 bars have closed on both sides
+of it (`swing_n = 5`); only pivots known at the signal bar are used.
 
-**2. Zone.** Price must be in the discount zone (below the 50% Fib
-level, measured from the confirmed leg) for a buy, or premium zone
-(above 50%) for a sell.
+**2. Location.** The previous candle close must be in the discount zone
+(below the confirmed leg's 50% Fib level) for a buy, or premium zone
+(above 50%) for a sell. The confirmation candle must close below EMA 50
+for a buy, or above EMA 50 for a sell.
 
-**3. Retracement.** Exactly 3 consecutive candles against the leg
-direction (3 red for a buy, 3 green for a sell) immediately before the
-confirmation candle. Any doji (body < 10% of the bar's range) breaks
-the sequence — start counting over.
+**3. Retracement.** At least 2 consecutive clean candles against the leg
+direction immediately before confirmation (red for a buy, green for a
+sell). The pullback extreme is taken across the full consecutive run. A
+doji (body < 10% of the bar's range) breaks the run.
 
-**4. Confirmation.** An engulfing candle: closes beyond the open of the
+**4. Swing retest.** The pullback low for a buy must enter the band from the
+last confirmed swing low up to `retest_tolerance_atr × ATR` above it, without
+breaking below that swing low. For a sell, the pullback high must enter the
+same-width band below the last confirmed swing high without breaking above
+it. This is checked on the pullback extreme before confirmation; it does not
+wait for a new pivot to confirm.
+
+**5. Confirmation.** An engulfing candle: closes beyond the open of the
 prior candle, and opens at or inside the prior candle's close.
 
-**5. Entry.** The open of the candle immediately after confirmation
+**6. Entry.** The open of the candle immediately after confirmation
 closes. Never enter on the confirmation candle itself.
 
-**6. Stop-loss.** Nearest confirmed support (buy) or resistance (sell)
+**7. Stop-loss.** Nearest confirmed support (buy) or resistance (sell)
 below/above entry, minus/plus **0.75× ATR(14)**. Earlier parameter
 comparisons favored a wider buffer, but the corrected out-of-sample
 portfolio result is negative; this setting is not proven robust.
 
-**7. Take-profit.** Entry ± 2× the stop distance (1:2 R:R).
+**8. Take-profit.** Entry ± 2× the stop distance (1:2 R:R).
 
-**8. Time-stop.** If neither SL nor TP is hit within 60 bars (10 days on
+**9. Time-stop.** If neither SL nor TP is hit within 60 bars (10 days on
 4H), close at the 60th bar's close. The backtest applies the configured
 adverse exit slippage and round-trip fees to that close. If the data ends
 before 60 bars are available, the trade is still open and is excluded from
 closed-trade metrics.
 
-**9. Support/resistance.** A level needs ≥2 confirmed swing touches
+**10. Support/resistance.** A level needs ≥2 confirmed swing touches
 within 0.15× ATR of each other to count. A single touch is not support.
 
 ---
@@ -85,7 +108,10 @@ within 0.15× ATR of each other to count. A single touch is not support.
 
 - [ ] Confirmed swing leg identified — write down direction, start price, end price
 - [ ] Price in discount/premium zone — write down the 50% level
-- [ ] 3 clean retracement candles, no doji — check each one's open/close
+- [ ] Two or more consecutive clean retracement candles, no doji
+- [ ] Higher-high/higher-low structure for buys or lower-high/lower-low for sells
+- [ ] Confirmation closes below EMA 50 for buys / above EMA 50 for sells
+- [ ] Pullback tests the prior swing zone without breaking through it
 - [ ] Confirmation candle closed (not just forming) — check the engulfing condition explicitly
 - [ ] Support/resistance level identified with ≥2 touches
 - [ ] Entry, stop, target calculated **before** placing the trade
@@ -151,18 +177,19 @@ Run the spread sensitivity analysis after generating the corrected signal
 log:
 
 ```powershell
-python scripts\scan_setups.py --config config\base.yaml --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" --out research\after_time_stop.csv
-python scripts\backtest_portfolio.py --config config\base.yaml --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" --setups research\after_time_stop.csv --scenario-name full
-python scripts\backtest_portfolio.py --config config\base.yaml --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" --setups research\after_time_stop.csv --scenario-name dev_2020_2023 --signal-start-date 2020-06-01 --signal-end-date 2023-12-31 --data-end-date 2023-12-31
-python scripts\backtest_portfolio.py --config config\base.yaml --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" --setups research\after_time_stop.csv --scenario-name oos_2024_2026 --signal-start-date 2024-01-01 --signal-end-date 2026-09-02
+python scripts\scan_setups.py --config config\base.yaml --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" --out research\after_filter_variant.csv
+python scripts\backtest_portfolio.py --config config\base.yaml --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" --setups research\after_filter_variant.csv --out-dir research\portfolio\filter_variant --scenario-name full
+python scripts\backtest_portfolio.py --config config\base.yaml --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" --setups research\after_filter_variant.csv --out-dir research\portfolio\filter_variant --scenario-name dev_2020_2023 --signal-start-date 2020-06-01 --signal-end-date 2023-12-31 --data-end-date 2023-12-31
+python scripts\backtest_portfolio.py --config config\base.yaml --file "t-view\BITSTAMP_GBPUSD, 240_e573d.csv" --setups research\after_filter_variant.csv --out-dir research\portfolio\filter_variant --scenario-name oos_2024_2026 --signal-start-date 2024-01-01 --signal-end-date 2026-09-02 --data-end-date 2026-09-02
 ```
 
 Each spread scenario writes its trade ledger, event ledger, and close-to-close
-equity curve under `research/portfolio/full/`, plus a sensitivity summary.
-The split scenarios are saved under their own folders. Review the rejection
-and forced-reduction logs before interpreting portfolio metrics. The
-per-trade scanner statistics and the portfolio simulation answer different
-questions and should not be compared as if they were the same backtest.
+equity curve under `research/portfolio/filter_variant/`, plus a sensitivity
+summary. The split scenarios are saved under their own folders. Review the
+rejection and forced-reduction logs before interpreting portfolio metrics.
+The per-trade scanner statistics and the portfolio simulation answer
+different questions and should not be compared as if they were the same
+backtest.
 
 ---
 
@@ -197,7 +224,7 @@ Steps to actually validate on a new chart:
 
 ## Honest limits — read this before trading anything on it
 
-- **The corrected out-of-sample sample is only 22 trades** and has
+- **The original-rule corrected out-of-sample sample is only 22 trades** and has
   negative expectancy in this model. It is not proof of profitability;
   a few outcomes can still move the estimate substantially.
 - **Only the stop-loss buffer was rigorously tuned** with a dev/test
