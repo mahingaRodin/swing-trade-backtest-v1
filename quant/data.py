@@ -55,7 +55,8 @@ class DataConfig:
 
     Inputs / fields:
         timestamp_col: Column name to promote to the index if present.
-        required_columns: Lowercased OHLCV column names that must exist.
+        required_columns: Lowercased price/volume columns that must exist.
+            ``volume`` can be omitted from this tuple when it is unavailable.
         duplicate_keep: Which row to keep when timestamps collide.
         gap_factor: A bar-to-bar delta larger than
             ``gap_factor * expected_bar_duration`` is reported as a gap.
@@ -63,8 +64,8 @@ class DataConfig:
         raise_on_gaps: If True, raise after detecting one or more gaps.
         raise_on_duplicates: If True, raise when duplicates are found
             (before dropping). Useful for strict raw-data audits.
-        validate_ohlc: If True, check high/low vs open/close consistency
-            and non-positive prices/volume.
+        validate_ohlc: If True, check high/low vs open/close consistency,
+            non-positive prices, and negative volume when volume is present.
         drop_invalid_ohlc: If True, drop failing OHLC rows; else raise.
         expect_24_7: If True (crypto), weekend/holiday holes count as gaps.
             If False (equity/FX cash sessions), gaps spanning Saturdays /
@@ -344,13 +345,11 @@ def _ohlc_invalid_mask(df: pd.DataFrame) -> pd.Series:
     h = df["high"]
     low = df["low"]
     c = df["close"]
-    v = df["volume"]
-    return (
+    bad = (
         o.isna()
         | h.isna()
         | low.isna()
         | c.isna()
-        | v.isna()
         | (h < low)
         | (h < o)
         | (h < c)
@@ -360,8 +359,11 @@ def _ohlc_invalid_mask(df: pd.DataFrame) -> pd.Series:
         | (h <= 0)
         | (low <= 0)
         | (c <= 0)
-        | (v < 0)
     )
+    if "volume" in df.columns:
+        volume = df["volume"]
+        bad |= volume.notna() & (volume < 0)
+    return bad
 
 
 def _validate_ohlc(
@@ -379,7 +381,8 @@ def _validate_ohlc(
     Outputs:
         Cleaned frame (possibly unchanged).
     Assumes:
-        Columns named in ``OHLCV_COLUMNS`` exist and are numeric-compatible.
+        Required OHLC columns exist and are numeric-compatible; volume is
+        checked only when present.
     """
     if not config.validate_ohlc:
         return df
@@ -487,10 +490,9 @@ def clean_ohlcv(
         config: Cleaning tunables; defaults to ``DataConfig()``.
     Outputs:
         (cleaned_df, report) where ``cleaned_df`` has a unique tz-aware
-        DatetimeIndex, columns ``open/high/low/close/volume`` (plus any
-        extra columns preserved), float dtypes for OHLCV, and **no
-        synthetic bars** for gaps. ``report`` lists everything dropped
-        and every gap found.
+        DatetimeIndex, required canonical columns, and **no synthetic bars**
+        for gaps. Volume is optional when not listed in ``required_columns``.
+        ``report`` lists everything dropped and every gap found.
     Assumes:
         Caller passes one symbol's bars only. Gap detection uses a fixed
         timedelta — not an exchange calendar — unless ``expect_24_7=False``

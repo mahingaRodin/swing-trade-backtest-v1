@@ -70,6 +70,21 @@ def test_row_with_high_below_low_is_dropped_and_counted():
     assert report.n_invalid_ohlc_dropped == 1
 
 
+def test_ohlc_cleaning_accepts_missing_volume_when_not_required():
+    raw = raw_frame([T0, T0 + H4, T0 + 2 * H4]).drop(columns="Volume")
+    raw["time"] = pd.to_datetime(raw["time"], unit="s", utc=True)
+
+    df, report = clean_ohlcv(
+        raw,
+        timeframe="4h",
+        config=DataConfig(required_columns=("open", "high", "low", "close")),
+    )
+
+    assert len(df) == 3
+    assert "volume" not in df.columns
+    assert report.n_invalid_ohlc_dropped == 0
+
+
 def test_missing_bar_is_reported_not_invented():
     raw = raw_frame([T0, T0 + H4, T0 + 3 * H4])       # the T0 + 2*H4 bar is missing
     raw["time"] = pd.to_datetime(raw["time"], unit="s", utc=True)

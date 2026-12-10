@@ -37,6 +37,9 @@ paper-trading checklist.
 | `config/base.yaml` | Current GBP/USD 4-hour strategy and cost settings |
 | `config/TEMPLATE.yaml` | Starting point for a separate market/timeframe config |
 | `strategies/gbpusd_swing_fib.pine` | TradingView Pine v6 strategy with entry, stop, and target plots |
+| `quant/swing_retest.py` / `scripts/backtest_swing_retest.py` | Causal swing-pullback-retest engine and local CSV backtester for the cTrader model |
+| `ctrader/SwingRetestResearchBot.cs` | cTrader Automate cBot source; order submission is disabled by default |
+| `ctrader/README.md` | cTrader setup, backtesting, parameter mapping, and limitations |
 | `tests/` | Regression tests for data, look-ahead behavior, outcomes, and portfolio logic |
 | `research/paper_trading_playbook.md` | Methodology, current reference results, and limitations |
 
@@ -68,6 +71,18 @@ filtered variant produced only one historical signal and none in the
 judge it; review
 `research/paper_trading_playbook.md` before interpreting results.
 
+## cTrader swing-retest research model
+
+The cTrader work is a separate trend-aligned strategy, not a port of the
+earlier Fibonacci/Pine model. It uses EMA 50 direction, confirmed swings,
+consecutive pullback candles, a causal bounce/retest zone, and next-bar market
+entries. Its Python CSV backtester and cBot parameters are documented in
+[ctrader/README.md](ctrader/README.md). The cBot defaults to no order
+submission; enable it only inside cTrader Strategy Tester when running a
+historical test. The available local CSV was audited without filling its 633
+reported irregular intervals. The default 1-pip cost run had negative net
+P&L and a 0.74 profit factor; it does not demonstrate an edge.
+
 ## Requirements and setup
 
 Use Python and PowerShell on Windows. From the repository root:
@@ -87,7 +102,7 @@ Run the test suite:
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-The current expected result is **28 passed, 2 xfailed**. The expected failures
+The current expected result is **39 passed, 2 xfailed**. The expected failures
 are documented in their tests; an `xfail` is not a passing validation of the
 underlying behavior.
 
