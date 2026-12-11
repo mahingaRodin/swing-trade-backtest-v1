@@ -7,6 +7,7 @@ from quant.swing_retest import (
     RetestConfig,
     backtest_signals,
     calculate_ema,
+    calculate_higher_timeframe_trend,
     calculate_wilder_atr,
     candle_intersects_zone,
     generate_signals,
@@ -46,6 +47,22 @@ def test_wilder_atr_uses_sma_seed_and_true_range():
     assert np.isnan(actual.iloc[0])
     assert actual.iloc[1] == pytest.approx(3.0)
     assert actual.iloc[2] == pytest.approx(3.0)
+
+
+def test_higher_timeframe_trend_uses_previous_completed_daily_bar():
+    closes = [10.0] * 6 + [12.0] * 6 + [8.0] * 6 + [9.0] * 6
+    bars = frame([(close, close + 0.2, close - 0.2, close) for close in closes])
+
+    trend = calculate_higher_timeframe_trend(bars, 2)
+    sloped_trend = calculate_higher_timeframe_trend(
+        bars,
+        2,
+        require_slope=True,
+    )
+
+    assert trend.iloc[12] == "long"
+    assert trend.iloc[18] == "short"
+    assert sloped_trend.iloc[18] == "short"
 
 
 def test_swing_pivot_requires_unique_extreme_in_confirmed_window():
@@ -91,6 +108,9 @@ def test_completed_bar_signal_uses_next_bar_open_and_causal_swing_retest():
         maximum_bars_to_retest=20,
         maximum_bars_to_confirmation=10,
         allow_shorts=False,
+        require_higher_timeframe_trend=False,
+        minimum_confirmation_body_atr=0.0,
+        minimum_confirmation_ema_distance_atr=0.0,
         stop_buffer_atr=0.0,
     )
 
@@ -103,6 +123,38 @@ def test_completed_bar_signal_uses_next_bar_open_and_causal_swing_retest():
     assert signal["bounce_index"] == 5
     assert signal["zone_bottom"] == pytest.approx(8.8)
     assert signal["zone_top"] == pytest.approx(9.5)
+
+
+def test_confirmation_quality_filters_reject_small_body_and_near_ema_candle():
+    bars = frame([
+        (9.0, 10.0, 8.0, 9.5),
+        (11.0, 12.0, 10.0, 11.5),
+        (11.0, 11.6, 10.0, 10.6),
+        (10.5, 10.7, 9.8, 10.0),
+        (10.0, 10.1, 9.0, 9.2),
+        (9.3, 9.8, 8.8, 9.5),
+        (9.5, 9.7, 9.1, 9.4),
+        (9.4, 10.0, 9.0, 9.8),
+        (9.7, 10.5, 9.6, 10.2),
+        (10.1, 10.4, 9.9, 10.0),
+    ])
+    settings = RetestConfig(
+        swing_bars=1,
+        ema_period=2,
+        atr_period=2,
+        maximum_bars_to_bounce=20,
+        maximum_bars_to_retest=20,
+        maximum_bars_to_confirmation=10,
+        allow_shorts=False,
+        require_higher_timeframe_trend=False,
+        minimum_confirmation_body_atr=100.0,
+        minimum_confirmation_ema_distance_atr=0.0,
+        stop_buffer_atr=0.0,
+    )
+
+    signals, _ = generate_signals(bars, settings)
+
+    assert signals == []
 
 
 def test_backtest_uses_stop_first_for_ambiguous_bar_and_records_costs():

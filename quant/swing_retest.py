@@ -27,6 +27,11 @@ class RetestConfig:
     cancel_on_opposite_setup: bool = True
     allow_multiple_setups: bool = False
     allow_reentry_from_setup: bool = False
+    higher_timeframe_ema_period: int = 50
+    require_higher_timeframe_trend: bool = True
+    require_higher_timeframe_slope: bool = True
+    minimum_confirmation_body_atr: float = 0.25
+    minimum_confirmation_ema_distance_atr: float = 0.10
     stop_method: str = "swing_zone_buffer"
     stop_buffer_atr: float = 0.75
     atr_stop_multiplier: float = 1.5
@@ -44,6 +49,7 @@ class RetestConfig:
             "maximum_bars_to_retest": self.maximum_bars_to_retest,
             "maximum_bars_to_confirmation": self.maximum_bars_to_confirmation,
             "maximum_hold_bars": self.maximum_hold_bars,
+            "higher_timeframe_ema_period": self.higher_timeframe_ema_period,
         }
         invalid = [name for name, value in positive.items() if value < 1]
         if invalid:
@@ -52,10 +58,22 @@ class RetestConfig:
             raise ValueError("stop_method must be swing_zone_buffer or atr.")
         if self.exit_method not in {"fixed_r", "opposite_signal"}:
             raise ValueError("exit_method must be fixed_r or opposite_signal.")
-        numeric = (self.stop_buffer_atr, self.atr_stop_multiplier, self.target_r)
+        numeric = (
+            self.stop_buffer_atr,
+            self.atr_stop_multiplier,
+            self.target_r,
+            self.minimum_confirmation_body_atr,
+            self.minimum_confirmation_ema_distance_atr,
+        )
         if not all(math.isfinite(value) for value in numeric):
             raise ValueError("Stop buffers, ATR multiplier, and target R must be finite.")
-        if self.stop_buffer_atr < 0 or self.atr_stop_multiplier <= 0 or self.target_r <= 0:
+        if (
+            self.stop_buffer_atr < 0
+            or self.atr_stop_multiplier <= 0
+            or self.target_r <= 0
+            or self.minimum_confirmation_body_atr < 0
+            or self.minimum_confirmation_ema_distance_atr < 0
+        ):
             raise ValueError("Stop buffers, ATR multiplier, and target R must be valid.")
         if self.retest_mode not in {"range_intersects", "body_intersects", "close_in_zone"}:
             raise ValueError("retest_mode must be range_intersects, body_intersects, or close_in_zone.")
@@ -91,6 +109,33 @@ def calculate_wilder_atr(bars: pd.DataFrame, period: int) -> pd.Series:
     for index in range(period, len(close)):
         result[index] = (result[index - 1] * (period - 1) + true_range[index]) / period
     return pd.Series(result, index=bars.index)
+
+
+def calculate_higher_timeframe_trend(
+    bars: pd.DataFrame,
+    ema_period: int,
+    require_slope: bool = False,
+) -> pd.Series:
+    """Return prior-completed-daily trend alignment for every H4 bar."""
+    if ema_period < 1:
+        raise ValueError("Higher-timeframe EMA period must be positive.")
+
+    daily_close = bars["close"].resample("1D").last().dropna()
+    daily_ema = calculate_ema(daily_close, ema_period)
+    target_days = bars.index.normalize() - pd.Timedelta(days=1)
+    prior_close = daily_close.reindex(target_days, method="ffill").to_numpy()
+    prior_ema = daily_ema.reindex(target_days, method="ffill").to_numpy()
+    previous_ema = daily_ema.shift(1).reindex(target_days, method="ffill").to_numpy()
+    values = np.full(len(bars), "neutral", dtype=object)
+    long_aligned = prior_close > prior_ema
+    short_aligned = prior_close < prior_ema
+    if require_slope:
+        ema_slope = prior_ema - previous_ema
+        long_aligned &= ema_slope > 0
+        short_aligned &= ema_slope < 0
+    values[long_aligned] = "long"
+    values[short_aligned] = "short"
+    return pd.Series(values, index=bars.index)
 
 
 def is_swing_high(bars: pd.DataFrame, pivot_index: int, left: int, right: int) -> bool:
@@ -157,6 +202,15 @@ def generate_signals(
 
     ema = calculate_ema(bars["close"], config.ema_period)
     atr = calculate_wilder_atr(bars, config.atr_period)
+    higher_trend = (
+        calculate_higher_timeframe_trend(
+            bars,
+            config.higher_timeframe_ema_period,
+            config.require_higher_timeframe_slope,
+        )
+        if config.require_higher_timeframe_trend
+        else pd.Series("neutral", index=bars.index, dtype="object")
+    )
     signals: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     pivots: list[dict[str, Any]] = []
@@ -193,7 +247,11 @@ def generate_signals(
                 and (bars["close"].iloc[index] > ema.iloc[index] if direction == "long"
                      else bars["close"].iloc[index] < ema.iloc[index])
             )
-            if not enabled or not trend_ok:
+            higher_trend_ok = (
+                not config.require_higher_timeframe_trend
+                or higher_trend.iloc[index] == direction
+            )
+            if not enabled or not trend_ok or not higher_trend_ok:
                 continue
             if config.cancel_on_opposite_setup:
                 for existing in setups:
@@ -350,6 +408,17 @@ def generate_signals(
                     cancel_setup(setup, index, "ema_confirmation_filter")
                 else:
                     _setup_event(events, setup, bars, index, "rejected", "confirmation_ema_filter")
+                continue
+            atr_value = float(atr.iloc[index])
+            if not math.isfinite(atr_value) or atr_value <= 0:
+                continue
+            confirmation_body = abs(close - float(row["open"]))
+            if confirmation_body < config.minimum_confirmation_body_atr * atr_value:
+                _setup_event(events, setup, bars, index, "rejected", "confirmation_body_filter")
+                continue
+            ema_distance = abs(close - ema_value)
+            if ema_distance < config.minimum_confirmation_ema_distance_atr * atr_value:
+                _setup_event(events, setup, bars, index, "rejected", "confirmation_ema_distance_filter")
                 continue
 
             if setup["last_signal_index"] == index:

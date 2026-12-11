@@ -235,6 +235,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--swing-bars", type=int, default=5)
     parser.add_argument("--ema-period", type=int, default=50)
     parser.add_argument("--atr-period", type=int, default=14)
+    parser.add_argument("--higher-timeframe-ema-period", type=int, default=50)
+    parser.add_argument(
+        "--require-higher-timeframe-trend",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
+        "--require-higher-timeframe-slope",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument("--minimum-confirmation-body-atr", type=float, default=0.25)
+    parser.add_argument("--minimum-confirmation-ema-distance-atr", type=float, default=0.10)
     parser.add_argument("--minimum-pullback-candles", type=int, default=2)
     parser.add_argument("--maximum-bars-to-bounce", type=int, default=50)
     parser.add_argument("--maximum-bars-to-retest", type=int, default=50)
@@ -296,6 +309,11 @@ def main() -> None:
         cancel_on_opposite_setup=args.cancel_on_opposite_setup,
         allow_multiple_setups=args.allow_multiple_setups,
         allow_reentry_from_setup=args.allow_reentry_from_setup,
+        higher_timeframe_ema_period=args.higher_timeframe_ema_period,
+        require_higher_timeframe_trend=args.require_higher_timeframe_trend,
+        require_higher_timeframe_slope=args.require_higher_timeframe_slope,
+        minimum_confirmation_body_atr=args.minimum_confirmation_body_atr,
+        minimum_confirmation_ema_distance_atr=args.minimum_confirmation_ema_distance_atr,
         stop_method=args.stop_method,
         stop_buffer_atr=args.stop_buffer_atr,
         atr_stop_multiplier=args.atr_stop_multiplier,

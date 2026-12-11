@@ -66,6 +66,24 @@ namespace cAlgo.Robots
         [Parameter("Allow re-entry from setup", DefaultValue = false)]
         public bool AllowReentryFromSetup { get; set; }
 
+        [Parameter("Higher timeframe", DefaultValue = "Daily")]
+        public TimeFrame HigherTimeFrame { get; set; }
+
+        [Parameter("Higher timeframe EMA period", DefaultValue = 50, MinValue = 2)]
+        public int HigherTimeframeEmaPeriod { get; set; }
+
+        [Parameter("Require higher timeframe trend", DefaultValue = true)]
+        public bool RequireHigherTimeframeTrend { get; set; }
+
+        [Parameter("Require higher timeframe slope", DefaultValue = true)]
+        public bool RequireHigherTimeframeSlope { get; set; }
+
+        [Parameter("Minimum confirmation body (ATR)", DefaultValue = 0.25, MinValue = 0)]
+        public double MinimumConfirmationBodyAtr { get; set; }
+
+        [Parameter("Minimum EMA distance (ATR)", DefaultValue = 0.10, MinValue = 0)]
+        public double MinimumConfirmationEmaDistanceAtr { get; set; }
+
         [Parameter("ATR period", DefaultValue = 14, MinValue = 1)]
         public int AtrPeriod { get; set; }
 
@@ -148,6 +166,15 @@ namespace cAlgo.Robots
             if (!AllowLongs && !AllowShorts)
             {
                 Print("Stopped: both trading directions are disabled.");
+                Stop();
+                return;
+            }
+
+            if (RequireHigherTimeframeTrend &&
+                string.Equals(HigherTimeFrame.ToString(), SignalTimeFrame.ToString(),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                Print("Stopped: higher timeframe must differ from signal timeframe.");
                 Stop();
                 return;
             }
@@ -317,7 +344,8 @@ namespace cAlgo.Robots
                 double ema = _emaValues[index];
                 bool trendOk = !double.IsNaN(ema) &&
                     (direction == "long" ? Bars.ClosePrices[index] > ema : Bars.ClosePrices[index] < ema);
-                if (!enabled || !trendOk)
+                bool higherTrendOk = IsHigherTimeFrameTrendAligned(direction);
+                if (!enabled || !trendOk || !higherTrendOk)
                     continue;
 
                 if (CancelOnOppositeSetup)
@@ -499,6 +527,26 @@ namespace cAlgo.Robots
                     continue;
                 }
 
+                double atrAtConfirmation = _atrValues[index];
+                if (double.IsNaN(atrAtConfirmation) || atrAtConfirmation <= 0)
+                    continue;
+
+                double confirmationBody = Math.Abs(close - Bars.OpenPrices[index]);
+                if (confirmationBody < MinimumConfirmationBodyAtr * atrAtConfirmation)
+                {
+                    Print("{0} confirmation rejected at {1}: body is too small.",
+                        setup.SetupId, Bars.OpenTimes[index]);
+                    continue;
+                }
+
+                double emaDistance = Math.Abs(close - emaAtBar);
+                if (emaDistance < MinimumConfirmationEmaDistanceAtr * atrAtConfirmation)
+                {
+                    Print("{0} confirmation rejected at {1}: too close to EMA.",
+                        setup.SetupId, Bars.OpenTimes[index]);
+                    continue;
+                }
+
                 if (setup.LastSignalIndex == index)
                     continue;
 
@@ -522,6 +570,56 @@ namespace cAlgo.Robots
             }
 
             return signals;
+        }
+
+        private bool IsHigherTimeFrameTrendAligned(string direction)
+        {
+            if (!RequireHigherTimeframeTrend)
+                return true;
+
+            try
+            {
+                Bars higherBars = MarketData.GetBars(HigherTimeFrame, SymbolName);
+                int completedIndex = higherBars.Count - 2;
+                if (completedIndex + 1 < HigherTimeframeEmaPeriod ||
+                    (RequireHigherTimeframeSlope && completedIndex < HigherTimeframeEmaPeriod))
+                {
+                    Print("Higher timeframe trend unavailable: not enough completed bars.");
+                    return false;
+                }
+
+                double ema = CalculateHigherTimeframeEma(higherBars, completedIndex);
+                double close = higherBars.ClosePrices[completedIndex];
+                bool closeAligned = direction == "long" ? close > ema : close < ema;
+                if (!RequireHigherTimeframeSlope)
+                    return closeAligned;
+
+                double previousEma = CalculateHigherTimeframeEma(
+                    higherBars, completedIndex - 1);
+                double emaSlope = ema - previousEma;
+                bool slopeAligned = direction == "long"
+                    ? emaSlope > 0
+                    : emaSlope < 0;
+                return closeAligned && slopeAligned;
+            }
+            catch (Exception error)
+            {
+                Print("Higher timeframe trend unavailable: {0}", error.Message);
+                return false;
+            }
+        }
+
+        private double CalculateHigherTimeframeEma(Bars bars, int endIndex)
+        {
+            double sum = 0;
+            for (int i = 0; i < HigherTimeframeEmaPeriod; i++)
+                sum += bars.ClosePrices[i];
+
+            double ema = sum / HigherTimeframeEmaPeriod;
+            double alpha = 2.0 / (HigherTimeframeEmaPeriod + 1.0);
+            for (int i = HigherTimeframeEmaPeriod; i <= endIndex; i++)
+                ema = alpha * bars.ClosePrices[i] + (1.0 - alpha) * ema;
+            return ema;
         }
 
         private bool IsSwingHigh(int pivotIndex)
@@ -719,6 +817,8 @@ namespace cAlgo.Robots
                 }
             }
 
+            DrawEntryParameters(position, signalIndex, stopPrice, targetPrice);
+
             Print(
                 "{0} position opened successfully: id={1}, entry={2}, stop={3}, target={4}, " +
                 "volume={5}, stop distance={6} pips.",
@@ -768,6 +868,56 @@ namespace cAlgo.Robots
                     position.Id, Bars.OpenTimes[index]);
                 if (CloseAndCheck(position, "time_stop"))
                     _positionEntryBars.Remove(position.Id);
+            }
+        }
+
+        private void DrawEntryParameters(
+            Position position,
+            int signalIndex,
+            double stopPrice,
+            double? targetPrice)
+        {
+            if (!Chart.IsVisible)
+                return;
+
+            try
+            {
+                int entryIndex = signalIndex + 1;
+                if (entryIndex >= Bars.Count)
+                    return;
+
+                DateTime entryTime = Bars.OpenTimes[entryIndex];
+                string objectName = "SRR_ENTRY_" + position.Id;
+                var fixedSize = new ChartRiskRewardFixedSizeType(position.VolumeInUnits);
+                ChartRiskReward riskReward = Chart.DrawRiskReward(
+                    objectName,
+                    entryTime,
+                    entryTime.AddHours(4),
+                    position.EntryPrice,
+                    OrderType.Market,
+                    position.TradeType,
+                    fixedSize);
+
+                riskReward.IsFixedRatio = false;
+                riskReward.EntryPrice = position.EntryPrice;
+                riskReward.StopLossPrice = stopPrice;
+                riskReward.TakeProfitPrice = targetPrice ?? position.EntryPrice;
+                riskReward.VolumeInUnits = position.VolumeInUnits;
+                riskReward.IsInteractive = false;
+                riskReward.IsLocked = true;
+                riskReward.Comment =
+                    "Entry=" + position.EntryPrice.ToString("F5") +
+                    " SL=" + stopPrice.ToString("F5") +
+                    " TP=" + (targetPrice.HasValue
+                        ? targetPrice.Value.ToString("F5")
+                        : "opposite_signal");
+                Print("Entry parameters drawn on chart for position {0}.", position.Id);
+            }
+            catch (Exception error)
+            {
+                Print(
+                    "Entry parameter drawing failed for position {0}; trade processing continues: {1}",
+                    position.Id, error.Message);
             }
         }
 

@@ -9,7 +9,9 @@ strategy. The bot does not submit orders by default.
 The default rules are:
 
 1. A confirmed swing high can seed a LONG setup only when the closed candle is
-   above EMA 50. A confirmed swing low can seed a SHORT only below EMA 50.
+   above EMA 50 and the prior completed daily bar is above its EMA 50. A
+   confirmed swing low requires the prior completed daily bar below its EMA 50.
+   The daily EMA must also slope in the trade direction.
 2. The setup needs at least two consecutive pullback candles: bearish for a
    LONG and bullish for a SHORT.
 3. The first confirmed swing low after a LONG pullback, or swing high after a
@@ -18,8 +20,9 @@ The default rules are:
 4. By default, any candle-range intersection counts as a retest. A close
    beyond the zone edge invalidates the setup. A later directional candle
    must confirm while still aligned with EMA 50.
-5. A market order is attempted at the next bar's open. No signal is backdated
-   to an earlier swing confirmation.
+5. A directional confirmation candle must have a body of at least 0.25 ATR and
+   close at least 0.10 ATR away from EMA 50. A market order is attempted at the
+   next bar's open. No signal is backdated to an earlier swing confirmation.
 
 Defaults are five bars on each side for swing confirmation, 50 bars to find a
 bounce, 50 bars to retest, and 20 bars to confirm. Same-bar retest and
@@ -66,6 +69,12 @@ non-visual/headless runs are skipped when the chart is not visible, and any
 unsupported-operation or file errors are logged. Use visual mode when you
 need screenshots for historical trades. cTrader CLI/Cloud chartshot support
 is not assumed.
+
+In visual mode, the cBot also draws a locked `ChartRiskReward` object at the
+entry bar. The object shows the actual fill, structural stop, target, and
+calculated volume. It is supplementary; drawing failures are logged and never
+interrupt order handling. Silent/headless runs skip the drawing because no
+visible chart exists.
 
 ## Create and backtest in cTrader Desktop
 
