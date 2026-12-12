@@ -64,7 +64,7 @@ commission; 20 ticks equals 0.0002 only when the chart's minimum tick is
 the feed.
 
 This is a research companion, not a validated or automated live-trading
-system. TradingView's fill model, pivot tie handling, entry-gap sizing, and
+system. cTrader's fill model, pivot tie handling, entry-gap sizing, and
 same-bar stop/target sequencing can differ from the Python simulator. The
 filtered variant produced only one historical signal and none in the
 2024–2026 holdout in the available data, which is not enough evidence to
