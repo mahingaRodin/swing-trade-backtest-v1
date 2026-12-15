@@ -1,4 +1,4 @@
-"""Audit local OHLC data and backtest the swing-pullback-retest strategy."""
+"""Audit local OHLC data and backtest the cTrader research entry models."""
 
 from __future__ import annotations
 
@@ -18,7 +18,10 @@ import pandas as pd
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
+from quant.breakout_reclaim import BREAKOUT_LOOKBACK, RECLAIM_WINDOW, generate_breakout_signals
+from quant.daily_range_rejection import generate_daily_range_rejection_signals
 from quant.data import DataConfig, clean_ohlcv
+from quant.rsi_pullback import RSI_OVERBOUGHT, RSI_OVERSOLD, RSI_PERIOD, generate_rsi_pullback_signals
 from quant.swing_retest import (
     ExecutionConfig,
     RetestConfig,
@@ -231,6 +234,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expect-24-7", action="store_true", help="Treat weekends as expected trading intervals.")
     parser.add_argument("--start", help="Inclusive signal date/time; naive values use the input timezone.")
     parser.add_argument("--end", help="Inclusive signal date/time; naive values use the input timezone.")
+    parser.add_argument("--data-end", help="Exclusive price-data cutoff, including trade exits.")
+    parser.add_argument(
+        "--entry-model",
+        choices=("swing_retest", "breakout_reclaim", "rsi_pullback", "daily_range_rejection"),
+        default="swing_retest",
+    )
 
     parser.add_argument("--swing-bars", type=int, default=5)
     parser.add_argument("--ema-period", type=int, default=50)
@@ -293,6 +302,11 @@ def main() -> None:
     if args.gap_factor <= 0:
         raise SystemExit("--gap-factor must be positive.")
     bars, quality = load_bars(args)
+    data_end = _utc_bound(args.data_end, args.input_timezone) if args.data_end else None
+    if data_end is not None:
+        bars = bars.loc[bars.index < data_end]
+        if bars.empty:
+            raise SystemExit("--data-end excludes all price data.")
     strategy = RetestConfig(
         swing_bars=args.swing_bars,
         ema_period=args.ema_period,
@@ -338,7 +352,29 @@ def main() -> None:
         maximum_spread_pips=args.maximum_spread_pips,
         disable_new_entries=args.disable_new_entries,
     )
-    signals, setup_log = generate_signals(bars, strategy)
+    if args.entry_model != "swing_retest":
+        if quality["declared_timeframe"] != "4h" or args.timestamp_semantics != "bar_open":
+            raise SystemExit(f"{args.entry_model} requires 4h bars with open timestamps.")
+    model_parameters = {}
+    if args.entry_model == "breakout_reclaim":
+        signals, setup_log = generate_breakout_signals(bars, strategy)
+        model_parameters = {
+            "breakout_lookback": BREAKOUT_LOOKBACK,
+            "reclaim_window": RECLAIM_WINDOW,
+        }
+    elif args.entry_model == "rsi_pullback":
+        signals, setup_log = generate_rsi_pullback_signals(bars, strategy)
+        model_parameters = {
+            "rsi_period": RSI_PERIOD, "rsi_oversold": RSI_OVERSOLD, "rsi_overbought": RSI_OVERBOUGHT,
+        }
+    elif args.entry_model == "daily_range_rejection":
+        signals, setup_log = generate_daily_range_rejection_signals(bars, strategy)
+        model_parameters = {
+            "reference_range": "previous completed D1 high and low",
+            "maximum_signals_per_direction_per_reference_day": 1,
+        }
+    else:
+        signals, setup_log = generate_signals(bars, strategy)
     start = _utc_bound(args.start, args.input_timezone) if args.start else None
     end = _utc_bound(args.end, args.input_timezone) if args.end else None
     if start is not None and end is not None and start > end:
@@ -371,6 +407,7 @@ def main() -> None:
     summary = summarize_trades(trades, equity)
     summary.update({
         "signal_count": len(signals),
+        "entry_model": args.entry_model,
         "setup_log_rows": len(complete_setup_log),
         "data_symbol_label": args.symbol,
         "timeframe": args.timeframe,
@@ -379,6 +416,11 @@ def main() -> None:
     _write_json(out_dir / "data_quality.json", quality)
     _write_json(out_dir / "assumptions.json", {
         "strategy": asdict(strategy),
+        "entry_model": args.entry_model,
+        "signal_start_inclusive": start,
+        "signal_end_inclusive": end,
+        "data_end_exclusive": data_end,
+        **model_parameters,
         "execution": asdict(execution),
         "data": quality,
         "position_sizing": (

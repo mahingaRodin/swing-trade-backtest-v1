@@ -1,10 +1,154 @@
-# cTrader swing-retest research bot
+# cTrader swing research bot
 
 `SwingRetestResearchBot.cs` is a cTrader Automate cBot for the trend-aligned
 swing-pullback-retest model. It is separate from the existing Fibonacci/Pine
-strategy. The bot does not submit orders by default.
+strategy. The bot defaults to signal logging and permits order submission
+only in Strategy Tester.
 
-## Entry model
+## Fusion Markets cTrader comparison through 15 December 2026
+
+The supplied screenshots show the long-only `swing_retest` baseline. The
+installed C# cBot was then run in cTrader Strategy Tester on Fusion Markets
+GBPUSD H4 with `daily_range_rejection`, longs enabled and shorts disabled.
+The observed tester settings were server M1 opening prices, a fixed
+1-pip spread, $30 commission per USD million traded and a $10,000 starting
+balance. The cBot settings used 1% risk, the 0.75 ATR structural-stop
+buffer, a 2R target, a 60-bar time stop, a one-position maximum and a 2%
+daily-loss entry block.
+
+| Period | Entry model | Closed trades | Win rate | Profit factor | Net P&L | Max equity drawdown |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2024 | Swing retest | 3 | 66.7% | 2.27 | +$119.58 | 1.88% |
+| 2024 | Daily range rejection | 13 | 23.1% | 0.57 | −$380.74 | 5.85% |
+| 2025 | Swing retest | 7 | 14.3% | 0.35 | −$304.65 | 4.49% |
+| 2025 | Daily range rejection | 15 | 26.7% | 0.68 | −$306.16 | 6.68% |
+| 2026 through 15 Dec | Swing retest | 7 | 28.6% | 0.77 | −$99.74 | 2.24% |
+| 2026 through 15 Dec | Daily range rejection | 10 | 40.0% | 1.21 | +$111.58 | 2.72% |
+| 1 Jan 2024–15 Dec 2026 | Swing retest | 17 | 29.4% | 0.72 | −$270.25 | 6.67% |
+| 1 Jan 2024–15 Dec 2026 | Daily range rejection, 0.25 ATR minimum body | 39 | 28.2% | 0.72 | −$644.13 | 11.13% |
+| 1 Jan 2024–15 Dec 2026 | Daily range rejection, 0.50 ATR minimum body | 22 | 31.8% | 0.87 | −$167.60 | 5.87% |
+
+Net P&L is from cTrader's Trade statistics table. The annual runs each
+start with $10,000. The full-period runs carry equity and positions across
+year boundaries. Raising the minimum candle body was a single same-sample
+test of stronger rejection confirmation. It improved the full-period loss
+and drawdown but stayed below a profit factor of 1. It remains a research
+setting. The source defaults were retained.
+
+### Historical check of the 0.50 ATR setting
+
+The 0.50 ATR long-only range rejection setting was selected using
+2024–2026 results. It was then tested with its settings fixed from
+1 January 2021 through 31 December 2023 on the Fusion Markets GBPUSD H4
+feed. The original long-only swing retest used its 0.25 ATR confirmation.
+Both C# runs used the same tester costs, data mode, risk and exits as above.
+
+| Entry model | Closed trades | Wins | Win rate | Profit factor | Net P&L | Max equity drawdown |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Swing retest | 8 | 5 | 62.5% | 3.33 | +$508.33 | 2.23% |
+| Daily range rejection, 0.50 ATR minimum body | 11 | 2 | 18.2% | 0.25 | −$592.28 | 7.79% |
+
+Range rejection failed the profit-factor screen of greater than 1 after
+costs. Swing retest passed in the older period on eight trades and lost
+money over 2024–2026. These are retrospective results. Forward validation
+would use observations after the selection date. Repeatedly choosing
+rules after viewing the historical check would introduce selection bias.
+[Sullivan, Timmermann and White on data snooping in trading rules](https://www.kevinsheppard.com/files/teaching/mfe/advanced-econometrics/Sullivan_Timmermann_White.pdf#page=1) ·
+[Bailey et al. on backtest overfitting](https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf)
+
+## GBP/USD H4 2025 comparison
+
+All four models used the same BITSTAMP H4 bars, completed D1 EMA 50 trend and
+slope filter, $10,000 starting balance, 1% risk, 0.75 ATR structural-stop
+buffer, 2R target, 60-bar time stop, one-position limit and 2% UTC-day
+equity-loss entry block. The replay modeled a 1-pip full spread, 2 pips of
+slippage per fill and 0.02% commission per side. Pre-2025 bars were available
+for warm-up. Price data and exits were capped at the end of 2025 UTC.
+
+| Entry model | Signals | Closed trades | Wins | Win rate | Net P&L | Profit factor | Max drawdown |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Swing retest | 19 | 17 | 5 | 29.4% | −$556.80 | 0.44 | 8.70% |
+| Breakout/reclaim | 24 | 17 | 3 | 17.6% | −$936.08 | 0.26 | 9.36% |
+| RSI pullback | 103 | 69 | 15 | 21.7% | −$2,565.76 | 0.42 | 27.11% |
+| Daily range rejection | 22 | 16 | 5 | 31.3% | −$247.81 | 0.75 | 5.01% |
+
+Daily range rejection had the highest win rate and profit factor in this
+comparison. All three candidates fell short of the profit factor goal of
+greater than 1, so swing retest stays the default research model. The RSI
+run had one position open at the data cutoff. The previously reported
+cTrader broker-feed result of −$489.40, 0.02 profit factor and 7 trades is
+a separate reference from these local OHLC replays.
+
+In the combined range-rejection run, the seven long trades earned $55.66
+at a 1.15 profit factor and the nine short trades lost $303.47 at a 0.50
+profit factor. This split comes from the same 2025 run and has seven long
+trades behind the higher figure.
+
+Reproduce the local comparison from the repository root:
+
+```powershell
+$data = "t-view\BITSTAMP_GBPUSD, 240_e573d.csv"
+foreach ($model in "swing_retest", "breakout_reclaim", "rsi_pullback", "daily_range_rejection") {
+    .\.venv\Scripts\python.exe scripts\backtest_swing_retest.py `
+        --entry-model $model --file $data --start 2025-01-01 --data-end 2026-01-01 `
+        --out-dir "data\processed\entry_model_2025\$model"
+}
+```
+
+### Breakout/reclaim rules
+
+Set **Entry model** to `breakout_reclaim` to reproduce the candidate.
+An H4 close beyond the high or low of the previous 20 completed H4 bars
+arms a setup. The H4 close and the last completed D1 close must align with
+their EMA 50 filters. During the next six H4 bars, a candle must touch the
+original channel boundary and close outside it in the breakout direction.
+A close at or inside that boundary, a D1 trend change, or expiry cancels
+the setup. The reclaim candle must meet the same directional body and H4
+EMA-distance thresholds as the baseline. A qualifying reclaim attempts
+entry on the next H4 bar, with the stop anchored beyond the reclaim wick.
+
+Published range-break and time-series momentum research motivated the
+candidate. The window and reclaim rule are specific to this experiment.
+[Range-break study](https://support-and-resistance.technicalanalysis.org.uk/BrockLakonishokLeBaron1992.pdf#page=2) ·
+[Time-series momentum study](https://fairmodel.econ.yale.edu/ec439/jpde.pdf#page=1)
+
+### RSI pullback rules
+
+Set **Entry model** to `rsi_pullback` to reproduce the candidate. In a
+completed D1 EMA 50 uptrend, wait for H4 Wilder RSI(2) to cross above 10
+after reaching 10 or lower. In a D1 downtrend, wait for it to cross below
+90 after reaching 90 or higher. The D1 trend and slope filter applies at
+the crossover, and entry uses the next H4 bar. The structural stop uses
+the low for longs or high for shorts across the extreme RSI sequence and
+its recovery bar, plus the existing 0.75 ATR buffer. The candidate uses
+the D1 trend filter, with entry confirmation driven by RSI.
+[StockCharts overview of the RSI(2) setup](https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/rsi-2)
+
+### Daily range rejection rules
+
+Set **Entry model** to `daily_range_rejection`. In a completed D1 EMA 50
+uptrend, a long signal requires an H4 candle to open at or above the
+previous completed daily low, trade below it, and close bullish inside the
+previous daily range. In a downtrend, a short signal mirrors this around
+the previous daily high. The candle body must be at least 0.25 ATR with
+the default settings. Only the first qualifying signal per direction for
+each reference day can attempt entry. Entry is on the next H4 bar and the
+existing 0.75 ATR stop buffer is applied beyond the rejection wick.
+Research on intraday FX support and resistance motivated testing the
+range boundary as an entry condition.
+[New York Fed study on FX support and resistance](https://www.newyorkfed.org/research/epr/00v06n2/0007osle.html)
+
+### Bar timing
+
+The cBot evaluates the latest completed H4 candle on the next bar's first
+tick. This corrects the earlier use of the penultimate candle in
+`OnBarClosed()`, whose collection already omits the forming candle.
+Historical trend alignment uses the completed higher-timeframe bar for
+each H4 candle's timestamp. The local replay builds D1 candles from H4
+data at UTC day boundaries, while cTrader uses its broker feed.
+[cTrader bar-event documentation](https://help.ctrader.com/ctrader-algo/documentation/cbots/cbot-bar-events/)
+
+## Swing-retest rules
 
 The default rules are:
 
@@ -70,22 +214,18 @@ unsupported-operation or file errors are logged. Use visual mode when you
 need screenshots for historical trades. cTrader CLI/Cloud chartshot support
 is not assumed.
 
-In visual mode, the cBot also draws a locked `ChartRiskReward` object at the
-entry bar. The object shows the actual fill, structural stop, target, and
-calculated volume. It is supplementary; drawing failures are logged and never
-interrupt order handling. Silent/headless runs skip the drawing because no
-visible chart exists.
+In visual mode, the cBot draws locked lines for the actual fill, structural
+stop and fixed target, and labels the filled volume at the entry bar. Drawing
+failures are logged and order handling continues. Silent/headless runs skip
+the drawing.
 
 ## Create and backtest in cTrader Desktop
 
 1. Open **Automate**, create a new cBot named `SwingRetestResearchBot`, and
    replace its generated class with the contents of
    `SwingRetestResearchBot.cs`.
-2. Build in cTrader. The source has not been compiled in this workspace:
-   cTrader Desktop and the .NET SDK are not installed here, so the installed
-   Automate/API version must be confirmed by building in your cTrader instance.
-   The bot uses `AccessRights.None`; .NET 6 cTrader file operations restrict
-   writes to the cBot's own data directory.
+2. Build in cTrader. The bot uses `AccessRights.None` and writes chartshots
+   under the cBot's own data directory.
 3. Select the broker's GBPUSD symbol and H4 timeframe in Strategy Tester.
    Keep **Allow order submission = false** for signal-only logging. Set it to
    **true only in Strategy Tester** to generate historical test trades; never
@@ -98,7 +238,6 @@ visible chart exists.
    spread** to 2 pips; its default 1-pip cap otherwise blocks those entries.
 5. Inspect the event log for setup creation, rejection/invalidation, spread
    and daily-loss blocks, order failures, attached protection, and time exits.
-   Verify order volume and stop levels on demo before any later use.
 
 ## Local CSV backtest
 

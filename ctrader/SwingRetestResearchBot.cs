@@ -11,6 +11,14 @@ namespace cAlgo.Robots
     public class SwingRetestResearchBot : Robot
     {
         private const string Label = "SwingRetestResearch";
+        private const int BreakoutLookback = 20;
+        private const int ReclaimWindow = 6;
+        private const int RsiPeriod = 2;
+        private const double RsiOversold = 10.0;
+        private const double RsiOverbought = 90.0;
+
+        [Parameter("Entry model", DefaultValue = "swing_retest")]
+        public string EntryModel { get; set; }
 
         [Parameter("Expected symbol", DefaultValue = "GBPUSD")]
         public string ExpectedSymbol { get; set; }
@@ -131,6 +139,9 @@ namespace cAlgo.Robots
         private readonly List<double> _emaValues = new List<double>();
         private readonly List<double> _atrValues = new List<double>();
         private readonly List<double> _trueRanges = new List<double>();
+        private readonly List<double> _rsiValues = new List<double>();
+        private double _averageGain;
+        private double _averageLoss;
         private readonly HashSet<string> _submittedSignals = new HashSet<string>();
         private readonly Dictionary<int, int> _positionEntryBars = new Dictionary<int, int>();
         private int _lastProcessedIndex = -1;
@@ -138,9 +149,29 @@ namespace cAlgo.Robots
         private DateTime _currentUtcDate;
         private double _dayStartEquity;
         private bool _dailyLossBlocked;
+        private Bars _higherBars;
+        private Bars _dailyBars;
+        private DateTime _lastRejectionLongDay = DateTime.MinValue;
+        private DateTime _lastRejectionShortDay = DateTime.MinValue;
+        private Breakout _pendingBreakout;
 
         protected override void OnStart()
         {
+            if (AllowOrderSubmission && !IsBacktesting)
+            {
+                Print("Stopped: order submission is available only in backtesting.");
+                Stop();
+                return;
+            }
+
+            if (EntryModel != "swing_retest" && EntryModel != "breakout_reclaim" &&
+                EntryModel != "rsi_pullback" && EntryModel != "daily_range_rejection")
+            {
+                Print("Stopped: unsupported entry model {0}.", EntryModel);
+                Stop();
+                return;
+            }
+
             if (!string.IsNullOrWhiteSpace(ExpectedSymbol) &&
                 !string.Equals(SymbolName, ExpectedSymbol, StringComparison.OrdinalIgnoreCase))
             {
@@ -215,12 +246,16 @@ namespace cAlgo.Robots
 
             _currentUtcDate = Server.Time.Date;
             _dayStartEquity = Account.Equity;
+            if (RequireHigherTimeframeTrend)
+                _higherBars = MarketData.GetBars(HigherTimeFrame, SymbolName);
+            if (EntryModel == "daily_range_rejection")
+                _dailyBars = MarketData.GetBars(TimeFrame.Daily, SymbolName);
             Positions.Opened += OnPositionOpened;
             Positions.Closed += OnPositionClosed;
             Print(
                 "Research cBot started. Symbol={0}, timeframe={1}, order submission={2}, " +
-                "EMA={3}, swing bars={4}, risk={5}% account currency={6}.",
-                SymbolName, Bars.TimeFrame, AllowOrderSubmission, EmaPeriod, SwingBars,
+                "EMA={3}, entry model={4}, risk={5}% account currency={6}.",
+                SymbolName, Bars.TimeFrame, AllowOrderSubmission, EmaPeriod, EntryModel,
                 RiskPercent, Account.Asset.Name);
             Print(
                 "Symbol specifications from cTrader: pip size={0}, pip value={1}, volume min={2}, " +
@@ -234,8 +269,9 @@ namespace cAlgo.Robots
                 EstimatedCommissionPercentPerSide, MaximumPositions, MaximumDailyLossPercent);
         }
 
-        protected override void OnBarClosed()
+        protected override void OnBar()
         {
+            // OnBar includes the forming bar and gives access to its entry timestamp.
             int closedIndex = Bars.Count - 2;
             if (closedIndex < 0 || closedIndex <= _lastProcessedIndex)
                 return;
@@ -243,7 +279,13 @@ namespace cAlgo.Robots
             for (int index = _lastProcessedIndex + 1; index <= closedIndex; index++)
             {
                 UpdateIndicators(index);
-                var signals = ProcessClosedBar(index);
+                IEnumerable<Signal> signals = EntryModel switch
+                {
+                    "breakout_reclaim" => ProcessBreakoutReclaim(index),
+                    "rsi_pullback" => ProcessRsiPullback(index),
+                    "daily_range_rejection" => ProcessDailyRangeRejection(index),
+                    _ => ProcessClosedBar(index)
+                };
                 ManageTimeStops(index);
 
                 foreach (var signal in signals)
@@ -260,6 +302,12 @@ namespace cAlgo.Robots
             }
 
             _lastProcessedIndex = closedIndex;
+        }
+
+        protected override void OnTick()
+        {
+            if (AllowOrderSubmission && BlockAfterDailyLoss)
+                IsDailyLossLimitReached();
         }
 
         protected override void OnError(Error error)
@@ -320,6 +368,225 @@ namespace cAlgo.Robots
                 {
                     _atrValues.Add(double.NaN);
                 }
+
+                if (EntryModel == "rsi_pullback")
+                    UpdateRsi(current);
+            }
+        }
+
+        private IEnumerable<Signal> ProcessDailyRangeRejection(int index)
+        {
+            double atr = _atrValues[index];
+            if (double.IsNaN(atr) || atr <= 0)
+                yield break;
+
+            int previousDay = GetCompletedBarIndex(_dailyBars, Bars.OpenTimes[index]);
+            if (previousDay < 0)
+                yield break;
+
+            DateTime referenceDay = _dailyBars.OpenTimes[previousDay];
+            double rangeLow = _dailyBars.LowPrices[previousDay];
+            double rangeHigh = _dailyBars.HighPrices[previousDay];
+            double open = Bars.OpenPrices[index];
+            double close = Bars.ClosePrices[index];
+            double low = Bars.LowPrices[index];
+            double high = Bars.HighPrices[index];
+            double body = close - open;
+            double minimumBody = MinimumConfirmationBodyAtr * atr;
+            if (close <= rangeLow || close >= rangeHigh)
+                yield break;
+
+            string direction;
+            double boundary;
+            if (AllowLongs && referenceDay != _lastRejectionLongDay &&
+                open >= rangeLow && low < rangeLow && body > 0 && body >= minimumBody)
+            {
+                direction = "long";
+                boundary = rangeLow;
+            }
+            else if (AllowShorts && referenceDay != _lastRejectionShortDay &&
+                open <= rangeHigh && high > rangeHigh && body < 0 && -body >= minimumBody)
+            {
+                direction = "short";
+                boundary = rangeHigh;
+            }
+            else
+            {
+                yield break;
+            }
+
+            if (!IsHigherTimeFrameTrendAligned(direction, index))
+                yield break;
+
+            if (direction == "long")
+                _lastRejectionLongDay = referenceDay;
+            else
+                _lastRejectionShortDay = referenceDay;
+
+            string setupId = "DR-" + index;
+            Print("{0} {1} prior daily range rejection at {2}, boundary={3}.",
+                setupId, direction, Bars.OpenTimes[index], boundary);
+            yield return new Signal
+            {
+                SetupId = setupId,
+                Direction = direction,
+                SignalIndex = index,
+                SignalTime = Bars.OpenTimes[index],
+                ZoneBottom = low,
+                ZoneTop = high,
+                Atr = atr
+            };
+        }
+
+        private void UpdateRsi(int index)
+        {
+            if (index > 0)
+            {
+                double change = Bars.ClosePrices[index] - Bars.ClosePrices[index - 1];
+                double gain = Math.Max(change, 0);
+                double loss = Math.Max(-change, 0);
+                if (index <= RsiPeriod)
+                {
+                    _averageGain += gain / RsiPeriod;
+                    _averageLoss += loss / RsiPeriod;
+                }
+                else
+                {
+                    _averageGain = (_averageGain * (RsiPeriod - 1) + gain) / RsiPeriod;
+                    _averageLoss = (_averageLoss * (RsiPeriod - 1) + loss) / RsiPeriod;
+                }
+            }
+
+            double total = _averageGain + _averageLoss;
+            _rsiValues.Add(index < RsiPeriod ? double.NaN
+                : total == 0 ? 50.0 : 100.0 * _averageGain / total);
+        }
+
+        private IEnumerable<Signal> ProcessRsiPullback(int index)
+        {
+            double atr = _atrValues[index];
+            if (index <= RsiPeriod || double.IsNaN(atr) || atr <= 0)
+                yield break;
+
+            double previousRsi = _rsiValues[index - 1];
+            double rsi = _rsiValues[index];
+            string direction;
+            if (AllowLongs && previousRsi <= RsiOversold && rsi > RsiOversold)
+                direction = "long";
+            else if (AllowShorts && previousRsi >= RsiOverbought && rsi < RsiOverbought)
+                direction = "short";
+            else
+                yield break;
+
+            if (!IsHigherTimeFrameTrendAligned(direction, index))
+                yield break;
+
+            double low = Bars.LowPrices[index];
+            double high = Bars.HighPrices[index];
+            bool isLong = direction == "long";
+            int prior = index - 1;
+            while (prior >= RsiPeriod &&
+                (isLong ? _rsiValues[prior] <= RsiOversold : _rsiValues[prior] >= RsiOverbought))
+            {
+                low = Math.Min(low, Bars.LowPrices[prior]);
+                high = Math.Max(high, Bars.HighPrices[prior]);
+                prior--;
+            }
+
+            string setupId = "RSI-" + index;
+            Print("{0} {1} RSI pullback ended at {2}, RSI {3:F2} to {4:F2}.",
+                setupId, direction, Bars.OpenTimes[index], previousRsi, rsi);
+            yield return new Signal
+            {
+                SetupId = setupId,
+                Direction = direction,
+                SignalIndex = index,
+                SignalTime = Bars.OpenTimes[index],
+                ZoneBottom = low,
+                ZoneTop = high,
+                Atr = atr
+            };
+        }
+
+        private IEnumerable<Signal> ProcessBreakoutReclaim(int index)
+        {
+            double atr = _atrValues[index];
+            double ema = _emaValues[index];
+            if (index < BreakoutLookback || double.IsNaN(ema) || double.IsNaN(atr) || atr <= 0)
+                yield break;
+
+            double close = Bars.ClosePrices[index];
+            double open = Bars.OpenPrices[index];
+            double low = Bars.LowPrices[index];
+            double high = Bars.HighPrices[index];
+
+            if (_pendingBreakout != null)
+            {
+                Breakout breakout = _pendingBreakout;
+                bool isLong = breakout.Direction == "long";
+                double signedDistance = isLong ? close - breakout.Level : breakout.Level - close;
+                if (index - breakout.Index > ReclaimWindow || signedDistance <= 0 ||
+                    !IsHigherTimeFrameTrendAligned(breakout.Direction, index))
+                {
+                    _pendingBreakout = null;
+                }
+                else
+                {
+                    bool touched = isLong ? low <= breakout.Level : high >= breakout.Level;
+                    double body = isLong ? close - open : open - close;
+                    double emaDistance = isLong ? close - ema : ema - close;
+                    if (touched && body > 0 && body >= MinimumConfirmationBodyAtr * atr &&
+                        emaDistance > 0 && emaDistance >= MinimumConfirmationEmaDistanceAtr * atr)
+                    {
+                        _pendingBreakout = null;
+                        Print("{0} {1} reclaim at {2}, channel boundary={3}.",
+                            breakout.Id, breakout.Direction, Bars.OpenTimes[index], breakout.Level);
+                        yield return new Signal
+                        {
+                            SetupId = breakout.Id,
+                            Direction = breakout.Direction,
+                            SignalIndex = index,
+                            SignalTime = Bars.OpenTimes[index],
+                            ZoneBottom = low,
+                            ZoneTop = high,
+                            Atr = atr,
+                            Ema = ema
+                        };
+                    }
+                    yield break;
+                }
+            }
+
+            double upper = double.NegativeInfinity;
+            double lower = double.PositiveInfinity;
+            for (int prior = index - BreakoutLookback; prior < index; prior++)
+            {
+                upper = Math.Max(upper, Bars.HighPrices[prior]);
+                lower = Math.Min(lower, Bars.LowPrices[prior]);
+            }
+
+            string direction;
+            double level;
+            if (AllowLongs && close > upper && close > ema)
+            {
+                direction = "long";
+                level = upper;
+            }
+            else if (AllowShorts && close < lower && close < ema)
+            {
+                direction = "short";
+                level = lower;
+            }
+            else
+            {
+                yield break;
+            }
+
+            if (IsHigherTimeFrameTrendAligned(direction, index))
+            {
+                _pendingBreakout = new Breakout(direction, level, index);
+                Print("{0} {1} breakout at {2}, channel boundary={3}.",
+                    _pendingBreakout.Id, direction, Bars.OpenTimes[index], level);
             }
         }
 
@@ -344,7 +611,7 @@ namespace cAlgo.Robots
                 double ema = _emaValues[index];
                 bool trendOk = !double.IsNaN(ema) &&
                     (direction == "long" ? Bars.ClosePrices[index] > ema : Bars.ClosePrices[index] < ema);
-                bool higherTrendOk = IsHigherTimeFrameTrendAligned(direction);
+                bool higherTrendOk = IsHigherTimeFrameTrendAligned(direction, index);
                 if (!enabled || !trendOk || !higherTrendOk)
                     continue;
 
@@ -572,15 +839,15 @@ namespace cAlgo.Robots
             return signals;
         }
 
-        private bool IsHigherTimeFrameTrendAligned(string direction)
+        private bool IsHigherTimeFrameTrendAligned(string direction, int signalIndex)
         {
             if (!RequireHigherTimeframeTrend)
                 return true;
 
             try
             {
-                Bars higherBars = MarketData.GetBars(HigherTimeFrame, SymbolName);
-                int completedIndex = higherBars.Count - 2;
+                Bars higherBars = _higherBars;
+                int completedIndex = GetCompletedBarIndex(higherBars, Bars.OpenTimes[signalIndex]);
                 if (completedIndex + 1 < HigherTimeframeEmaPeriod ||
                     (RequireHigherTimeframeSlope && completedIndex < HigherTimeframeEmaPeriod))
                 {
@@ -607,6 +874,22 @@ namespace cAlgo.Robots
                 Print("Higher timeframe trend unavailable: {0}", error.Message);
                 return false;
             }
+        }
+
+        private static int GetCompletedBarIndex(Bars bars, DateTime signalOpen)
+        {
+            // Locate the bar containing the signal candle's open, then use its predecessor.
+            int first = 0;
+            int end = bars.Count;
+            while (first < end)
+            {
+                int middle = first + (end - first) / 2;
+                if (bars.OpenTimes[middle] <= signalOpen)
+                    first = middle + 1;
+                else
+                    end = middle;
+            }
+            return first - 2;
         }
 
         private double CalculateHigherTimeframeEma(Bars bars, int endIndex)
@@ -726,7 +1009,9 @@ namespace cAlgo.Robots
                     ? referenceEntry - signal.Atr * AtrStopMultiplier
                     : referenceEntry + signal.Atr * AtrStopMultiplier;
             }
-            double stopDistance = Math.Abs(referenceEntry - stopPrice);
+            double stopDistance = signal.Direction == "long"
+                ? referenceEntry - stopPrice
+                : stopPrice - referenceEntry;
             if (stopDistance <= Symbol.TickSize)
             {
                 Print("{0} skipped: stop is not on the protective side of the current quote.", signalKey);
@@ -888,29 +1173,19 @@ namespace cAlgo.Robots
 
                 DateTime entryTime = Bars.OpenTimes[entryIndex];
                 string objectName = "SRR_ENTRY_" + position.Id;
-                var fixedSize = new ChartRiskRewardFixedSizeType(position.VolumeInUnits);
-                ChartRiskReward riskReward = Chart.DrawRiskReward(
-                    objectName,
-                    entryTime,
-                    entryTime.AddHours(4),
-                    position.EntryPrice,
-                    OrderType.Market,
-                    position.TradeType,
-                    fixedSize);
-
-                riskReward.IsFixedRatio = false;
-                riskReward.EntryPrice = position.EntryPrice;
-                riskReward.StopLossPrice = stopPrice;
-                riskReward.TakeProfitPrice = targetPrice ?? position.EntryPrice;
-                riskReward.VolumeInUnits = position.VolumeInUnits;
-                riskReward.IsInteractive = false;
-                riskReward.IsLocked = true;
-                riskReward.Comment =
-                    "Entry=" + position.EntryPrice.ToString("F5") +
-                    " SL=" + stopPrice.ToString("F5") +
-                    " TP=" + (targetPrice.HasValue
-                        ? targetPrice.Value.ToString("F5")
-                        : "opposite_signal");
+                DateTime lineEnd = entryTime.AddHours(4);
+                Chart.DrawTrendLine(objectName + "_Entry", entryTime, position.EntryPrice,
+                    lineEnd, position.EntryPrice, Color.DodgerBlue).IsLocked = true;
+                Chart.DrawTrendLine(objectName + "_Stop", entryTime, stopPrice,
+                    lineEnd, stopPrice, Color.Red).IsLocked = true;
+                if (targetPrice.HasValue)
+                {
+                    double target = targetPrice.Value;
+                    Chart.DrawTrendLine(objectName + "_Target", entryTime, target,
+                        lineEnd, target, Color.Green).IsLocked = true;
+                }
+                Chart.DrawText(objectName + "_Volume", position.VolumeInUnits + " units",
+                    entryTime, position.EntryPrice, Color.DodgerBlue).IsLocked = true;
                 Print("Entry parameters drawn on chart for position {0}.", position.Id);
             }
             catch (Exception error)
@@ -1046,6 +1321,21 @@ namespace cAlgo.Robots
             public int Index { get; }
             public int ConfirmedAt { get; }
             public double Price { get; }
+        }
+
+        private sealed class Breakout
+        {
+            public Breakout(string direction, double level, int index)
+            {
+                Direction = direction;
+                Level = level;
+                Index = index;
+            }
+
+            public string Id => "BR-" + Index;
+            public string Direction { get; }
+            public double Level { get; }
+            public int Index { get; }
         }
 
         private enum SetupStage

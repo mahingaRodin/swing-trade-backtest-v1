@@ -37,7 +37,7 @@ paper-trading checklist.
 | `config/base.yaml` | Current GBP/USD 4-hour strategy and cost settings |
 | `config/TEMPLATE.yaml` | Starting point for a separate market/timeframe config |
 | `strategies/gbpusd_swing_fib.pine` | TradingView Pine v6 strategy with entry, stop, and target plots |
-| `quant/swing_retest.py` / `scripts/backtest_swing_retest.py` | Causal swing-pullback-retest engine and local CSV backtester for the cTrader model |
+| `ctrader/README.md` / `scripts/backtest_swing_retest.py` | cTrader entry-model comparison and shared local CSV backtester |
 | `ctrader/SwingRetestResearchBot.cs` | cTrader Automate cBot source; order submission is disabled by default |
 | `ctrader/README.md` | cTrader setup, backtesting, parameter mapping, and limitations |
 | `tests/` | Regression tests for data, look-ahead behavior, outcomes, and portfolio logic |
@@ -81,7 +81,11 @@ entries. Its Python CSV backtester and cBot parameters are documented in
 submission; enable it only inside cTrader Strategy Tester when running a
 historical test. The available local CSV was audited without filling its 633
 reported irregular intervals. The default 1-pip cost run had negative net
-P&L and a 0.74 profit factor; it does not demonstrate an edge.
+P&L and a 0.74 profit factor; it does not demonstrate an edge. A separate
+2025 comparison screened H4 breakout/reclaim, RSI pullback and prior-day
+range rejection under the same risk and cost settings. The range rejection
+led this comparison with a 31.3% win rate and 0.75 profit factor across 16
+closed trades. See the [2025 comparison](ctrader/README.md#gbpusd-h4-2025-comparison).
 
 ## Requirements and setup
 

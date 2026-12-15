@@ -2,6 +2,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from quant.breakout_reclaim import generate_breakout_signals
+from quant.daily_range_rejection import generate_daily_range_rejection_signals
+from quant.rsi_pullback import calculate_wilder_rsi, generate_rsi_pullback_signals
 from quant.swing_retest import (
     ExecutionConfig,
     RetestConfig,
@@ -22,6 +25,121 @@ def frame(rows, start="2024-01-01"):
         columns=["open", "high", "low", "close"],
         index=pd.date_range(start, periods=len(rows), freq="4h", tz="UTC"),
     )
+
+
+@pytest.mark.parametrize("direction", ["long", "short"])
+def test_daily_range_rejection_uses_completed_day_and_limits_repeated_entries(direction):
+    rows = [(10, 11, 9, 10)] * 6 + [
+        (8.6, 10, 8.0, 9.6),   # Opened beyond the boundary.
+        (9.5, 9.7, 8.8, 8.9),  # Closed beyond the boundary.
+        (9.1, 10.4, 8.7, 10.2),
+        (9.1, 10.6, 8.5, 10.4),  # Repeated rejection of the same level.
+        (10, 10.5, 9.5, 10),
+        (10, 10.5, 9.5, 10),
+        (9.1, 10.4, 8.7, 10.2),  # The new reference low is 8.0.
+    ]
+    if direction == "short":
+        rows = [(20 - o, 20 - low, 20 - high, 20 - c) for o, high, low, c in rows]
+    bars = frame(rows)
+    config = RetestConfig(atr_period=2, require_higher_timeframe_trend=False)
+
+    before_rejection, _ = generate_daily_range_rejection_signals(bars.iloc[:8], config)
+    at_rejection, _ = generate_daily_range_rejection_signals(bars.iloc[:9], config)
+    signals, events = generate_daily_range_rejection_signals(bars, config)
+
+    assert before_rejection == []
+    assert len(at_rejection) == len(signals) == 1
+    assert signals[0]["direction"] == direction
+    assert signals[0]["signal_index"] == 8
+    assert signals[0]["entry_index"] == 9
+    stop_anchor = "zone_bottom" if direction == "long" else "zone_top"
+    assert signals[0][stop_anchor] == at_rejection[0][stop_anchor]
+    assert events.iloc[0]["reference_day"] == bars.index[0]
+    assert events.iloc[0]["boundary"] == (9 if direction == "long" else 11)
+
+
+def test_wilder_rsi_seeds_after_two_price_changes():
+    rsi = calculate_wilder_rsi(np.array([10, 9, 8, 7, 8], dtype=float))
+
+    assert np.isnan(rsi[:2]).all()
+    np.testing.assert_allclose(rsi[2:], [0, 0, 50])
+    assert calculate_wilder_rsi(np.array([10, 10, 10], dtype=float))[-1] == 50
+
+
+@pytest.mark.parametrize("direction", ["long", "short"])
+def test_rsi_pullback_waits_for_recovery_and_uses_pullback_extreme(direction):
+    rows = [
+        (10, 10.5, 9.5, 10),
+        (10, 10.2, 8.8, 9),
+        (9, 9.2, 7.0, 8),
+        (8, 8.2, 6.5, 7),
+        (7, 8.5, 6.6, 8),
+        (8, 8.5, 5.5, 8),
+    ]
+    if direction == "short":
+        rows = [(20 - o, 20 - low, 20 - high, 20 - c) for o, high, low, c in rows]
+    bars = frame(rows)
+    config = RetestConfig(atr_period=2, require_higher_timeframe_trend=False)
+
+    before_recovery, _ = generate_rsi_pullback_signals(bars.iloc[:4], config)
+    at_recovery, _ = generate_rsi_pullback_signals(bars.iloc[:5], config)
+    signals, _ = generate_rsi_pullback_signals(bars, config)
+    without_daily_warmup, _ = generate_rsi_pullback_signals(bars, RetestConfig(atr_period=2))
+
+    assert before_recovery == without_daily_warmup == []
+    assert len(signals) == len(at_recovery) == 1
+    signal = signals[0]
+    assert signal["direction"] == direction
+    assert signal["signal_index"] == 4
+    assert signal["entry_index"] == 5
+    stop_anchor = "zone_bottom" if direction == "long" else "zone_top"
+    assert signal[stop_anchor] == at_recovery[0][stop_anchor] == (6.5 if direction == "long" else 13.5)
+
+
+@pytest.mark.parametrize("direction", ["long", "short"])
+def test_breakout_reclaim_uses_prior_channel_and_enters_on_next_bar(direction):
+    rows = [(10, 11, 9, 10)] * 20 + [
+        (10, 13, 10, 12),
+        (12, 13, 11.5, 12.5),  # No touch of the original channel.
+        (11, 12.6, 10.5, 12.4),
+        (12.5, 14, 12, 13),
+    ]
+    if direction == "short":
+        rows = [(20 - o, 20 - low, 20 - high, 20 - c) for o, high, low, c in rows]
+    bars = frame(rows)
+    config = RetestConfig(ema_period=3, require_higher_timeframe_trend=False)
+
+    before_reclaim, _ = generate_breakout_signals(bars.iloc[:22], config)
+    at_reclaim, _ = generate_breakout_signals(bars.iloc[:23], config)
+    signals, events = generate_breakout_signals(bars, config)
+
+    assert before_reclaim == []
+    assert signals == at_reclaim
+    assert len(signals) == 1
+    assert signals[0]["direction"] == direction
+    assert signals[0]["breakout_index"] == 20
+    assert signals[0]["signal_index"] == 22
+    assert signals[0]["entry_index"] == 23
+    assert signals[0]["zone_bottom"] == bars["low"].iloc[22]
+    assert signals[0]["zone_top"] == bars["high"].iloc[22]
+    assert events["event"].tolist() == ["breakout", "signal"]
+
+
+@pytest.mark.parametrize(("intervening", "reason"), [
+    ([(11.5, 12.1, 10, 10.9)], "close_back_inside_channel"),
+    ([(12, 12.25, 11.5, 12)] * 6, "reclaim_timeout"),
+])
+def test_breakout_reclaim_discards_invalid_or_expired_channel(intervening, reason):
+    bars = frame(
+        [(10, 11, 9, 10)] * 20 + [(10, 13, 10, 12)]
+        + intervening + [(11, 12.6, 10.5, 12.4)]
+    )
+    config = RetestConfig(ema_period=3, require_higher_timeframe_trend=False)
+    signals, events = generate_breakout_signals(bars, config)
+
+    assert signals == []
+    assert events["event"].tolist() == ["breakout", "invalidated"]
+    assert events.iloc[1]["reason"] == reason
 
 
 def test_ema_uses_sma_seed_and_recursive_update():
