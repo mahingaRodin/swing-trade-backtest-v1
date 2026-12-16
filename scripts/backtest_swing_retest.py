@@ -19,7 +19,11 @@ import pandas as pd
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from quant.breakout_reclaim import BREAKOUT_LOOKBACK, RECLAIM_WINDOW, generate_breakout_signals
-from quant.daily_range_rejection import generate_daily_range_rejection_signals
+from quant.daily_range_rejection import (
+    MINIMUM_NET_REWARD_RISK,
+    STRUCTURE_TARGET_DAILY_BARS,
+    generate_daily_range_rejection_signals,
+)
 from quant.data import DataConfig, clean_ohlcv
 from quant.rsi_pullback import RSI_OVERBOUGHT, RSI_OVERSOLD, RSI_PERIOD, generate_rsi_pullback_signals
 from quant.swing_retest import (
@@ -237,7 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-end", help="Exclusive price-data cutoff, including trade exits.")
     parser.add_argument(
         "--entry-model",
-        choices=("swing_retest", "breakout_reclaim", "rsi_pullback", "daily_range_rejection"),
+        choices=("swing_retest", "breakout_reclaim", "rsi_pullback", "daily_range_rejection", "daily_range_target"),
         default="swing_retest",
     )
 
@@ -367,12 +371,22 @@ def main() -> None:
         model_parameters = {
             "rsi_period": RSI_PERIOD, "rsi_oversold": RSI_OVERSOLD, "rsi_overbought": RSI_OVERBOUGHT,
         }
-    elif args.entry_model == "daily_range_rejection":
-        signals, setup_log = generate_daily_range_rejection_signals(bars, strategy)
+    elif args.entry_model in ("daily_range_rejection", "daily_range_target"):
+        use_structure_target = args.entry_model == "daily_range_target"
+        if use_structure_target and (strategy.stop_method != "swing_zone_buffer" or strategy.exit_method != "fixed_r"):
+            raise SystemExit("daily_range_target requires --stop-method swing_zone_buffer and --exit-method fixed_r.")
+        signals, setup_log = generate_daily_range_rejection_signals(
+            bars, strategy, use_structure_target=use_structure_target,
+        )
         model_parameters = {
             "reference_range": "previous completed D1 high and low",
             "maximum_signals_per_direction_per_reference_day": 1,
         }
+        if use_structure_target:
+            model_parameters.update(
+                structure_target_daily_bars=STRUCTURE_TARGET_DAILY_BARS,
+                minimum_net_reward_risk=MINIMUM_NET_REWARD_RISK,
+            )
     else:
         signals, setup_log = generate_signals(bars, strategy)
     start = _utc_bound(args.start, args.input_timezone) if args.start else None

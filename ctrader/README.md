@@ -5,6 +5,67 @@ swing-pullback-retest model. It is separate from the existing Fibonacci/Pine
 strategy. The bot defaults to signal logging and permits order submission
 only in Strategy Tester.
 
+## Market structure target experiment
+
+`daily_range_target` uses the daily-range rejection entry and the 0.75 ATR
+stop buffer below the rejection low for longs or above the rejection high
+for shorts. It targets the high or low of the last five completed daily bars.
+The cBot skips entries with less than 1.5 times estimated risk in net
+reward at the adverse entry price allowed by its market-range order. Use
+`swing_zone_buffer` and `fixed_r` for the stop and exit settings. This mode
+uses the daily price level as its target, so the regular target multiple
+does not affect it. The five-day rule is a mechanical adaptation of Steven
+Hart's use of a prior structure level as the target and an ATR buffer
+beyond the swing for the stop.
+[The Trading Channel tutorial](https://www.youtube.com/watch?v=2h5ryPi6ZYo) ·
+[cTrader market-range order API](https://help.ctrader.com/ctrader-algo/references/General/Robot/ExecuteMarketRangeOrder/)
+
+The local BITSTAMP GBPUSD H4 replay compared both modes long-only with a
+0.50 ATR minimum body, D1 EMA 50 and slope, 1% risk, a 2% daily-loss entry
+block, the same stop, and the same estimated costs. Each window started
+with $10,000.
+
+| Window | Target | Closed trades | Win rate | Profit factor | Net P&L |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2021–2023 | Fixed 2R | 8 | 50.0% | 2.19 | +$369.77 |
+| 2021–2023 | Prior daily structure | 2 | 0.0% | 0.00 | −$124.92 |
+| 2024–2 Sep 2026 | Fixed 2R | 12 | 58.3% | 1.91 | +$427.13 |
+| 2024–2 Sep 2026 | Prior daily structure | 1 | 0.0% | 0.00 | −$94.18 |
+
+The structure target rejected 19 of 22 signals for insufficient estimated
+net reward. The fixed-2R local control earned $369.77 over 2021–2023.
+The existing Fusion Markets test of that control lost $592.28 over the
+same dates. Feed and execution differences are material. These periods
+have been reviewed before, and the new variant has only a local replay.
+The result supports keeping order submission in Strategy Tester.
+
+### Trade comparison for the 2021–2023 fixed-2R control
+
+The exported Fusion Markets cTrader report verified `daily_range_rejection`
+on GBPUSD H4 with longs only, D1 EMA 50, a 0.50 ATR minimum body,
+a 0.75 ATR stop buffer, 2R target, and 1% risk. It used server M1 bars,
+a 1-pip fixed spread and $30 commission per USD million traded. This
+repeat run returned −$588.12, a 0.25 profit factor, and 2 wins in 11 trades.
+The earlier run returned −$592.28. The reason for the $4.16 difference
+between those cTrader runs is unverified.
+
+The cBot journal showed 12 signals, 11 fills and one skip at the
+concurrent-position cap. The simulator recorded nine stop-loss exits,
+one take-profit exit and one position closed at the test cutoff. The
+gross result was −$566.56 before $8.74 in commissions and $12.82 in swaps.
+The local replay had 8 trades, 4 wins and +$369.77. None of the broker entry
+timestamps fell within 24 hours of a local entry. The closest pair was
+33 hours apart.
+
+BITSTAMP bars opened on four-hour UTC boundaries and included 845 Saturday
+bars in this window. Fusion Markets entries followed different H4
+boundaries, and cTrader used its native completed D1 bars. The local replay
+builds daily ranges from H4 candles at UTC midnight. These differences can
+change the signals before fill and cost differences come into play. The
+comparison isolates the mismatch to the trade sets and leaves the
+contributions of price feed, candle construction and indicator warm-up
+unresolved.
+
 ## Fusion Markets cTrader comparison through 15 December 2026
 
 The supplied screenshots show the long-only `swing_retest` baseline. The
@@ -137,6 +198,96 @@ existing 0.75 ATR stop buffer is applied beyond the rejection wick.
 Research on intraday FX support and resistance motivated testing the
 range boundary as an entry condition.
 [New York Fed study on FX support and resistance](https://www.newyorkfed.org/research/epr/00v06n2/0007osle.html)
+
+### Daily range rejection with next-candle confirmation
+
+To compare entries against the Fusion Markets fixed-2R report, set **Entry
+model** to `daily_range_confirmation` and use the report's other settings.
+For a long, the H4 candle immediately after the rejection must close above
+the rejection high and hold above its low. The short rule mirrors this.
+The D1 trend must still align when the confirmation closes. Entry then
+uses the next H4 open. With the structural stop method, the stop uses the
+original rejection wick and the ATR measured on that rejection candle.
+
+The Fusion Markets GBPUSD H4 replay for 2021–2023 changed only the entry
+model. The confirmation rule closed five trades, all at the stop, for
+−$446.52 and a 0.00 profit factor. Max equity drawdown was 4.64%.
+The original rule closed 11 trades with two wins, −$588.12, a 0.25
+profit factor and 7.75% max equity drawdown.
+
+All five confirmed setups were losses in the original run and exited at
+the same timestamps in both runs. Confirmation raised the long entry
+prices by 2.3 to 51.5 pips and excluded both original winners. The same
+five setups lost $449.93 in the original run. The smaller overall loss
+came mainly from trading fewer setups.
+
+### Trade excursion diagnostics
+
+Enable **Log trade excursions** in Strategy Tester to write each protected
+position’s best and worst observed price moves to the **Logs** tab. The
+values are in units of initial stop risk, before commissions and swap.
+The bot observes bid for longs and ask for shorts at the tester's available
+price updates. The log identifies each position and records the exit reason
+or indicates that the position was open when the test ended. Compare the
+log with the HTML report to see which trades moved into profit and how they
+closed.
+
+The first diagnostic report ran long-only `swing_retest` on Fusion Markets
+GBPUSD H4 in 2021–2023 with a 0.25 ATR minimum body and a 2R target. It
+returned +$511.18, a 3.35 profit factor, five wins in eight trades and
+2.22% maximum equity drawdown. The three take-profit exits won. Two
+stop-loss exits showed no observed favorable move. Three trades hit the
+time limit. Two of those were profitable, and the third reached +1.868R
+before closing at a net loss of $42.21. The report covers the older period.
+Run the same diagnostics on 1 January 2024 through 15 December 2026 to
+examine the period in which the baseline lost money.
+
+The diagnostic run for 1 January 2024 through 15 December 2026 returned
+−$264.72, a 0.73 profit factor, five wins in 17 trades and 6.64% maximum
+equity drawdown. It recorded 11 stop-loss exits, four targets and two
+time stops. Eight of the 12 losing trades peaked below +0.5R. Three
+losers reached at least +1R and lost $216.16 combined. In a simple
+accounting illustration, replacing those three losses with zero net
+P&L puts the run at −$48.56. This calculation does not simulate stop
+changes, earlier exits, re-entries, costs or position sizing.
+
+### Swing retest with a market structure filter
+
+Set **Entry model** to `swing_retest_structure` to test the original swing
+retest with an additional entry condition. For longs, the two latest
+confirmed H4 swing highs and the two latest confirmed H4 swing lows must
+each rise. Shorts require both pairs to fall. The cBot checks the pivots
+already confirmed on the signal candle and uses the existing entry timing.
+Retest rules, risk sizing and exits follow the selected baseline settings.
+Run this candidate using the same Fusion Markets dates and inputs as the
+2024–2026 diagnostic report. This period is suitable for development.
+
+The long-only Fusion Markets GBPUSD H4 test from 1 January 2024 through
+15 December 2026 changed only the entry model. The filter kept all five
+baseline winners and screened out three losing trades. It closed 14 trades
+with a 35.7% win rate, 0.96 profit factor, −$26.82 net P&L and 5.05% max
+equity drawdown. The original swing retest closed 17 trades with a 29.4%
+win rate, 0.73 profit factor, −$264.72 and 6.64% max equity drawdown. All
+14 retained trades kept their original entry timestamps. The larger
+balance after the skipped losses increased size on two later losses. This
+run fell short of a profit factor above 1.
+
+The same rule and tester settings on 1 January 2021 through 31 December
+2023 produced 6 closed trades, 3 wins, a 50.0% win rate, 2.13 profit
+factor, +$246.87 net P&L and 3.00% max equity drawdown. The original swing
+retest closed 8 trades with 5 wins, a 62.5% win rate, 3.35 profit factor,
++$511.18 and 2.22% max equity drawdown. The filter kept all three original
+losses and removed two winners worth $264.31. The six retained trades had
+identical entries, sizes and net P&L. The filter improved one reviewed
+period and weakened the other.
+
+The two standalone 2025 reports both used server M1 opening prices and a
+fixed 1-pip spread. The original swing retest made 7 trades with 1 win,
+a 0.35 profit factor and −$302.97. The structure filter made 6 trades
+with 1 win, a 0.42 profit factor and −$220.77. Both had 4.48% max equity
+drawdown. The six shared trades had identical fills, sizes and net P&L.
+The difference was a single $82.20 loss that the filter skipped on
+29 December. Server-tick results for this comparison are pending.
 
 ### Bar timing
 

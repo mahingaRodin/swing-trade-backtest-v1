@@ -66,6 +66,35 @@ def test_wilder_rsi_seeds_after_two_price_changes():
     assert calculate_wilder_rsi(np.array([10, 10, 10], dtype=float))[-1] == 50
 
 
+def test_structure_target_uses_completed_days_and_checks_the_entry_quote():
+    rows = [(10, 14, 9, 10)] * 6 + [(10, 12, 9, 10)] * 24 + [
+        (9.1, 10.4, 8.7, 10.2),
+        (10.2, 15, 9, 14.5),
+    ]
+    bars = frame(rows)
+    strategy = RetestConfig(
+        atr_period=2, require_higher_timeframe_trend=False, stop_buffer_atr=0,
+    )
+    execution = ExecutionConfig(
+        pip_size=0.01, minimum_volume=1, maximum_volume=1000, volume_step=1,
+        full_spread_pips=0, slippage_price_per_fill=0, commission_percent_per_side=0,
+    )
+    signals, _ = generate_daily_range_rejection_signals(
+        bars, strategy, use_structure_target=True,
+    )
+    assert len(signals) == 1
+    assert signals[0]["structure_target"] == 14
+
+    trades, _, _ = backtest_signals(bars, signals, strategy, execution)
+    assert trades.iloc[0]["target_price"] == 14
+    assert trades.iloc[0]["exit_reason"] == "TARGET"
+
+    bars.loc[bars.index[-1], "open"] = 12
+    trades, events, _ = backtest_signals(bars, signals, strategy, execution)
+    assert trades.empty
+    assert events.iloc[0]["reason"] == "insufficient_net_reward_risk"
+
+
 @pytest.mark.parametrize("direction", ["long", "short"])
 def test_rsi_pullback_waits_for_recovery_and_uses_pullback_extreme(direction):
     rows = [

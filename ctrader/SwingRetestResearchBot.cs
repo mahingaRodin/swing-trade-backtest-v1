@@ -16,6 +16,8 @@ namespace cAlgo.Robots
         private const int RsiPeriod = 2;
         private const double RsiOversold = 10.0;
         private const double RsiOverbought = 90.0;
+        private const int StructureTargetDailyBars = 5;
+        private const double MinimumNetRewardRisk = 1.5;
 
         [Parameter("Entry model", DefaultValue = "swing_retest")]
         public string EntryModel { get; set; }
@@ -31,6 +33,9 @@ namespace cAlgo.Robots
 
         [Parameter("Capture chartshots", DefaultValue = true)]
         public bool CaptureChartshots { get; set; }
+
+        [Parameter("Log trade excursions", DefaultValue = false)]
+        public bool LogTradeExcursions { get; set; }
 
         [Parameter("Allow longs", DefaultValue = true)]
         public bool AllowLongs { get; set; }
@@ -144,6 +149,8 @@ namespace cAlgo.Robots
         private double _averageLoss;
         private readonly HashSet<string> _submittedSignals = new HashSet<string>();
         private readonly Dictionary<int, int> _positionEntryBars = new Dictionary<int, int>();
+        private readonly Dictionary<int, TradeExcursion> _tradeExcursions =
+            new Dictionary<int, TradeExcursion>();
         private int _lastProcessedIndex = -1;
         private int _nextSetupId = 1;
         private DateTime _currentUtcDate;
@@ -153,6 +160,7 @@ namespace cAlgo.Robots
         private Bars _dailyBars;
         private DateTime _lastRejectionLongDay = DateTime.MinValue;
         private DateTime _lastRejectionShortDay = DateTime.MinValue;
+        private Signal _pendingDailyRejection;
         private Breakout _pendingBreakout;
 
         protected override void OnStart()
@@ -165,9 +173,19 @@ namespace cAlgo.Robots
             }
 
             if (EntryModel != "swing_retest" && EntryModel != "breakout_reclaim" &&
-                EntryModel != "rsi_pullback" && EntryModel != "daily_range_rejection")
+                EntryModel != "rsi_pullback" && EntryModel != "daily_range_rejection" &&
+                EntryModel != "daily_range_target" && EntryModel != "daily_range_confirmation" &&
+                EntryModel != "swing_retest_structure")
             {
                 Print("Stopped: unsupported entry model {0}.", EntryModel);
+                Stop();
+                return;
+            }
+
+            if (EntryModel == "daily_range_target" &&
+                (StopMethod != "swing_zone_buffer" || ExitMethod != "fixed_r"))
+            {
+                Print("Stopped: daily_range_target requires swing_zone_buffer and fixed_r settings.");
                 Stop();
                 return;
             }
@@ -248,7 +266,8 @@ namespace cAlgo.Robots
             _dayStartEquity = Account.Equity;
             if (RequireHigherTimeframeTrend)
                 _higherBars = MarketData.GetBars(HigherTimeFrame, SymbolName);
-            if (EntryModel == "daily_range_rejection")
+            if (EntryModel == "daily_range_rejection" || EntryModel == "daily_range_target" ||
+                EntryModel == "daily_range_confirmation")
                 _dailyBars = MarketData.GetBars(TimeFrame.Daily, SymbolName);
             Positions.Opened += OnPositionOpened;
             Positions.Closed += OnPositionClosed;
@@ -284,6 +303,8 @@ namespace cAlgo.Robots
                     "breakout_reclaim" => ProcessBreakoutReclaim(index),
                     "rsi_pullback" => ProcessRsiPullback(index),
                     "daily_range_rejection" => ProcessDailyRangeRejection(index),
+                    "daily_range_target" => ProcessDailyRangeRejection(index),
+                    "daily_range_confirmation" => ProcessDailyRangeConfirmation(index),
                     _ => ProcessClosedBar(index)
                 };
                 ManageTimeStops(index);
@@ -294,6 +315,13 @@ namespace cAlgo.Robots
                     {
                         Print("Signal {0} at {1} skipped: callback is processing a later bar; no stale market entry.",
                             signal.SetupId, Bars.OpenTimes[index]);
+                        continue;
+                    }
+
+                    if (EntryModel == "swing_retest_structure" && !HasDirectionalSwingStructure(signal.Direction))
+                    {
+                        Print("{0} skipped at {1}: the latest confirmed H4 swing highs and lows do not both progress {2}.",
+                            signal.SetupId, Bars.OpenTimes[index], signal.Direction == "long" ? "higher" : "lower");
                         continue;
                     }
 
@@ -308,11 +336,32 @@ namespace cAlgo.Robots
         {
             if (AllowOrderSubmission && BlockAfterDailyLoss)
                 IsDailyLossLimitReached();
+
+            if (_tradeExcursions.Count == 0)
+                return;
+
+            double bid = Symbol.Bid;
+            double ask = Symbol.Ask;
+            foreach (TradeExcursion excursion in _tradeExcursions.Values)
+                excursion.Observe(bid, ask);
         }
 
         protected override void OnError(Error error)
         {
             Print("cTrader error: {0}", error.Code);
+        }
+
+        private bool HasDirectionalSwingStructure(string direction)
+        {
+            // The caller has processed all pivots confirmed through the signal candle.
+            var highs = _pivots.Where(pivot => pivot.Kind == "high").TakeLast(2).ToArray();
+            var lows = _pivots.Where(pivot => pivot.Kind == "low").TakeLast(2).ToArray();
+            if (highs.Length != 2 || lows.Length != 2)
+                return false;
+
+            return direction == "long"
+                ? highs[1].Price > highs[0].Price && lows[1].Price > lows[0].Price
+                : highs[1].Price < highs[0].Price && lows[1].Price < lows[0].Price;
         }
 
         private void UpdateIndicators(int index)
@@ -374,6 +423,33 @@ namespace cAlgo.Robots
             }
         }
 
+        private IEnumerable<Signal> ProcessDailyRangeConfirmation(int index)
+        {
+            Signal rejection = _pendingDailyRejection;
+            _pendingDailyRejection = null;
+
+            if (rejection != null && index == rejection.SignalIndex + 1)
+            {
+                bool isLong = rejection.Direction == "long";
+                double close = Bars.ClosePrices[index];
+                bool confirmed = isLong
+                    ? close > rejection.ZoneTop && Bars.LowPrices[index] > rejection.ZoneBottom
+                    : close < rejection.ZoneBottom && Bars.HighPrices[index] < rejection.ZoneTop;
+                if (confirmed && IsHigherTimeFrameTrendAligned(rejection.Direction, index))
+                {
+                    rejection.SignalIndex = index;
+                    rejection.SignalTime = Bars.OpenTimes[index];
+                    Print("{0} confirmed on the next H4 candle at {1}.", rejection.SetupId, rejection.SignalTime);
+                    yield return rejection;
+                    yield break;
+                }
+
+                Print("{0} expired without confirmation on the next H4 candle.", rejection.SetupId);
+            }
+
+            _pendingDailyRejection = ProcessDailyRangeRejection(index).FirstOrDefault();
+        }
+
         private IEnumerable<Signal> ProcessDailyRangeRejection(int index)
         {
             double atr = _atrValues[index];
@@ -382,6 +458,10 @@ namespace cAlgo.Robots
 
             int previousDay = GetCompletedBarIndex(_dailyBars, Bars.OpenTimes[index]);
             if (previousDay < 0)
+                yield break;
+
+            bool useStructureTarget = EntryModel == "daily_range_target";
+            if (useStructureTarget && previousDay + 1 < StructureTargetDailyBars)
                 yield break;
 
             DateTime referenceDay = _dailyBars.OpenTimes[previousDay];
@@ -424,6 +504,20 @@ namespace cAlgo.Robots
                 _lastRejectionShortDay = referenceDay;
 
             string setupId = "DR-" + index;
+            double? structureTarget = null;
+            if (useStructureTarget)
+            {
+                bool isLong = direction == "long";
+                double target = isLong ? rangeHigh : rangeLow;
+                for (int day = previousDay - 1; day > previousDay - StructureTargetDailyBars; day--)
+                {
+                    target = isLong
+                        ? Math.Max(target, _dailyBars.HighPrices[day])
+                        : Math.Min(target, _dailyBars.LowPrices[day]);
+                }
+                structureTarget = target;
+            }
+
             Print("{0} {1} prior daily range rejection at {2}, boundary={3}.",
                 setupId, direction, Bars.OpenTimes[index], boundary);
             yield return new Signal
@@ -434,7 +528,8 @@ namespace cAlgo.Robots
                 SignalTime = Bars.OpenTimes[index],
                 ZoneBottom = low,
                 ZoneTop = high,
-                Atr = atr
+                Atr = atr,
+                StructureTarget = structureTarget
             };
         }
 
@@ -1030,6 +1125,28 @@ namespace cAlgo.Robots
                 return;
             }
 
+            double? targetPrice = signal.StructureTarget;
+            double? structureTargetPips = null;
+            if (targetPrice.HasValue)
+            {
+                double rewardPips = (signal.Direction == "long"
+                    ? targetPrice.Value - referenceEntry
+                    : referenceEntry - targetPrice.Value) / Symbol.PipSize;
+                double netReward = (rewardPips - EstimatedSlippagePips - estimatedRoundTripCostPips)
+                    * Symbol.PipValue
+                    - commissionPerUnit;
+                double adverseFillRisk = riskPerUnit + EstimatedSlippagePips * Symbol.PipValue
+                    + commissionPerUnit;
+                double netRewardRisk = netReward / adverseFillRisk;
+                if (netRewardRisk < MinimumNetRewardRisk)
+                {
+                    Print("{0} skipped: net reward/risk {1:F2} is below {2:F2}.",
+                        signalKey, netRewardRisk, MinimumNetRewardRisk);
+                    return;
+                }
+                structureTargetPips = rewardPips;
+            }
+
             double rawVolume = riskBudget / (riskPerUnit + commissionPerUnit);
             double volume = Symbol.NormalizeVolumeInUnits(rawVolume, RoundingMode.Down);
             if (volume < Symbol.VolumeInUnitsMin || volume > Symbol.VolumeInUnitsMax)
@@ -1042,13 +1159,16 @@ namespace cAlgo.Robots
             TradeType tradeType = signal.Direction == "long" ? TradeType.Buy : TradeType.Sell;
             double stopLossPips = stopDistance / Symbol.PipSize;
             double? takeProfitPips = ExitMethod == "fixed_r"
-                ? (double?)(TargetR * stopLossPips)
+                ? structureTargetPips ?? TargetR * stopLossPips
                 : null;
             Print(
                 "{0} order attempt: {1}, volume={2}, reference={3}, stop={4}, risk budget={5} {6}.",
                 signalKey, tradeType, volume, referenceEntry, stopPrice, riskBudget, Account.Asset.Name);
-            TradeResult order = ExecuteMarketOrder(
-                tradeType, SymbolName, volume, Label, stopLossPips, takeProfitPips, signalKey);
+            TradeResult order = targetPrice.HasValue
+                ? ExecuteMarketRangeOrder(tradeType, SymbolName, volume, EstimatedSlippagePips,
+                    referenceEntry, Label, stopLossPips, takeProfitPips, signalKey)
+                : ExecuteMarketOrder(tradeType, SymbolName, volume, Label, stopLossPips,
+                    takeProfitPips, signalKey);
             if (!order.IsSuccessful || order.Position == null)
             {
                 Print("{0} order rejected by cTrader: {1}.", signalKey, order.Error);
@@ -1085,12 +1205,22 @@ namespace cAlgo.Robots
                 return;
             }
 
-            double? targetPrice = null;
+            if (targetPrice.HasValue &&
+                (tradeType == TradeType.Buy ? targetPrice.Value <= position.EntryPrice
+                    : targetPrice.Value >= position.EntryPrice))
+            {
+                Print("{0} fill crossed the structure target; closing position {1}.",
+                    signalKey, position.Id);
+                if (CloseAndCheck(position, "invalid_target_after_fill"))
+                    _positionEntryBars.Remove(position.Id);
+                return;
+            }
+
             if (ExitMethod == "fixed_r")
             {
-                targetPrice = tradeType == TradeType.Buy
+                targetPrice = targetPrice ?? (tradeType == TradeType.Buy
                     ? position.EntryPrice + TargetR * actualRisk
-                    : position.EntryPrice - TargetR * actualRisk;
+                    : position.EntryPrice - TargetR * actualRisk);
                 TradeResult targetResult = position.ModifyTakeProfitPrice(targetPrice.Value);
                 if (!targetResult.IsSuccessful)
                 {
@@ -1100,6 +1230,15 @@ namespace cAlgo.Robots
                         _positionEntryBars.Remove(position.Id);
                     return;
                 }
+            }
+
+            if (LogTradeExcursions && Positions.Any(openPosition => openPosition.Id == position.Id))
+            {
+                var excursion = new TradeExcursion(
+                    signalKey, position.TradeType, position.EntryPrice,
+                    position.StopLoss ?? stopPrice);
+                excursion.Observe(Symbol.Bid, Symbol.Ask);
+                _tradeExcursions[position.Id] = excursion;
             }
 
             DrawEntryParameters(position, signalIndex, stopPrice, targetPrice);
@@ -1216,6 +1355,9 @@ namespace cAlgo.Robots
         {
             Positions.Opened -= OnPositionOpened;
             Positions.Closed -= OnPositionClosed;
+            foreach (var tracked in _tradeExcursions)
+                PrintTradeExcursion(tracked.Key, tracked.Value, "open_at_test_end");
+
             Print("Research cBot stopped. It does not submit orders unless Allow order submission is enabled.");
         }
 
@@ -1235,7 +1377,24 @@ namespace cAlgo.Robots
                 return;
 
             _positionEntryBars.Remove(position.Id);
+            if (_tradeExcursions.TryGetValue(position.Id, out TradeExcursion excursion))
+            {
+                _tradeExcursions.Remove(position.Id);
+                PrintTradeExcursion(position.Id, excursion, args.Reason.ToString());
+            }
             CaptureChartshot(position, "EXIT");
+        }
+
+        private void PrintTradeExcursion(int positionId, TradeExcursion excursion, string status)
+        {
+            var trade = History.LastOrDefault(item => item.PositionId == positionId);
+            Print(
+                "Trade excursion setup={0}, position={1}, status={2}, best={3:F3}R, " +
+                "worst={4:F3}R, exit={5}, net={6}.",
+                excursion.SetupId, positionId, status,
+                excursion.BestR, excursion.WorstR,
+                trade?.ClosingPrice.ToString(CultureInfo.InvariantCulture) ?? "unavailable",
+                trade?.NetProfit.ToString(CultureInfo.InvariantCulture) ?? "unavailable");
         }
 
         private void CaptureChartshot(Position position, string eventType)
@@ -1367,6 +1526,36 @@ namespace cAlgo.Robots
             public int LastSignalIndex { get; set; } = -1;
         }
 
+        private sealed class TradeExcursion
+        {
+            private readonly TradeType _direction;
+            private readonly double _entryPrice;
+            private readonly double _initialRisk;
+
+            public TradeExcursion(string setupId, TradeType direction, double entryPrice, double stopPrice)
+            {
+                SetupId = setupId;
+                _direction = direction;
+                _entryPrice = entryPrice;
+                _initialRisk = Math.Abs(entryPrice - stopPrice);
+            }
+
+            public string SetupId { get; }
+            public double BestR { get; private set; }
+            public double WorstR { get; private set; }
+
+            public void Observe(double bid, double ask)
+            {
+                if (_initialRisk <= 0 || bid <= 0 || ask <= 0)
+                    return;
+
+                double move = _direction == TradeType.Buy ? bid - _entryPrice : _entryPrice - ask;
+                double moveR = move / _initialRisk;
+                BestR = Math.Max(BestR, moveR);
+                WorstR = Math.Min(WorstR, moveR);
+            }
+        }
+
         private sealed class Signal
         {
             public string SetupId { get; set; }
@@ -1375,6 +1564,7 @@ namespace cAlgo.Robots
             public double ZoneBottom { get; set; }
             public double ZoneTop { get; set; }
             public double Atr { get; set; }
+            public double? StructureTarget { get; set; }
             public double Ema { get; set; }
             public DateTime SignalTime { get; set; }
         }

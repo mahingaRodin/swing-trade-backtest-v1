@@ -660,6 +660,23 @@ def backtest_signals(
                 2.0 * half_spread + 2.0 * execution.slippage_price_per_fill
                 + 2.0 * entry_fill * execution.commission_percent_per_side / 100.0
             )
+            structure_target = signal.get("structure_target")
+            if structure_target is not None:
+                reward_distance = (
+                    structure_target - entry_fill if direction == "long" else entry_fill - structure_target
+                )
+                net_reward_risk = (
+                    (reward_distance - round_trip_cost_per_unit)
+                    / (risk_distance + round_trip_cost_per_unit)
+                )
+                if net_reward_risk < signal["minimum_net_reward_risk"]:
+                    pending_signal_events.append({
+                        "setup_id": signal["setup_id"], "direction": direction,
+                        "event": "rejected", "reason": "insufficient_net_reward_risk",
+                        "event_time": timestamp, "signal_time": signal["signal_time"],
+                        "target": structure_target, "net_reward_risk": net_reward_risk,
+                    })
+                    continue
             units = _floor_step(
                 min(
                     risk_budget / (risk_distance + round_trip_cost_per_unit),
@@ -680,6 +697,8 @@ def backtest_signals(
                 if direction == "long"
                 else entry_fill - strategy.target_r * risk_distance
             ) if strategy.exit_method == "fixed_r" else math.nan
+            if structure_target is not None:
+                target = structure_target
             entry_fee = units * entry_fill * execution.commission_percent_per_side / 100.0
             cash -= entry_fee
             position = {
