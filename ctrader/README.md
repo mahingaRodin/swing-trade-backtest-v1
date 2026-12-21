@@ -2,8 +2,25 @@
 
 `SwingRetestResearchBot.cs` is a cTrader Automate cBot for the trend-aligned
 swing-pullback-retest model. It is separate from the existing Fibonacci/Pine
-strategy. The bot defaults to signal logging and permits order submission
-only in Strategy Tester.
+strategy. The bot defaults to signal logging. Real-money execution is blocked.
+
+## Demo forward test
+
+Load `presets/demo.cbotset` on a USD demo account for GBPUSD H4. It opts
+into demo orders with the original long-only entry, a 2R target, a one-pip
+entry spread cap and a two-pip market range. It skips entries if the symbol
+already has a position or pending order. Run only one bot on this pair.
+The two historical presets keep demo execution disabled.
+
+The demo estimates 0.25% equity risk per trade ($25 at $10,000 or $0.25
+at $100). It rounds volume down and skips a trade below the broker minimum.
+Stops can slip. A 1% equity drop from the daily reference blocks new entries
+without closing open trades. The reference resets at UTC rollover or on
+restart. Avoid restarting while a position is open because the bot cannot
+restore its time stop. Keep cTrader running for a local instance.
+
+The demo uses tighter sizing and a different order type from the historical
+comparison. Evaluate fills, costs and skipped trades separately.
 
 ## Market structure target experiment
 
@@ -379,7 +396,7 @@ the drawing.
    under the cBot's own data directory.
 3. Select the broker's GBPUSD symbol and H4 timeframe in Strategy Tester.
    Keep **Allow order submission = false** for signal-only logging. Set it to
-   **true only in Strategy Tester** to generate historical test trades; never
+   **true** with **Enable demo execution** off for historical test trades. Never
    attach an enabled instance to a live account while validating. Enable
    **Capture chartshots** and use visual mode if you want entry/exit PNGs.
 4. Use the broker's available history and configure spread, commission, and

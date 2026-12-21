@@ -31,6 +31,17 @@ namespace cAlgo.Robots
         [Parameter("Allow order submission", DefaultValue = false)]
         public bool AllowOrderSubmission { get; set; }
 
+        [Parameter("Enable demo execution", DefaultValue = false)]
+        public bool EnableDemoExecution { get; set; }
+
+        private bool CanExecute => AllowOrderSubmission && (IsBacktesting ||
+            (EnableDemoExecution && !Account.IsLive && SymbolName == "GBPUSD" &&
+             Bars.TimeFrame == TimeFrame.Hour4 && RiskPercent > 0 && RiskPercent <= 0.25 &&
+             MaximumPositions == 1 && BlockAfterDailyLoss && MaximumDailyLossPercent > 0 &&
+             MaximumDailyLossPercent <= 1 && MaximumSpreadPips > 0 && MaximumSpreadPips <= 1 &&
+             EstimatedSlippagePips >= 2 && EstimatedCommissionPercentPerSide >= 0.02 &&
+             ExitMethod == "fixed_r" && AllowLongs && !AllowShorts));
+
         [Parameter("Capture chartshots", DefaultValue = true)]
         public bool CaptureChartshots { get; set; }
 
@@ -165,9 +176,9 @@ namespace cAlgo.Robots
 
         protected override void OnStart()
         {
-            if (AllowOrderSubmission && !IsBacktesting)
+            if (AllowOrderSubmission && !CanExecute)
             {
-                Print("Stopped: order submission is available only in backtesting.");
+                Print("Stopped: orders require backtesting or a demo account with demo safeguards enabled. Live execution blocked.");
                 Stop();
                 return;
             }
@@ -307,7 +318,8 @@ namespace cAlgo.Robots
                     "daily_range_confirmation" => ProcessDailyRangeConfirmation(index),
                     _ => ProcessClosedBar(index)
                 };
-                ManageTimeStops(index);
+                if (CanExecute)
+                    ManageTimeStops(index);
 
                 foreach (var signal in signals)
                 {
@@ -1040,7 +1052,7 @@ namespace cAlgo.Robots
                 Print("{0} skipped: duplicate signal processing.", signalKey);
                 return;
             }
-            if (!AllowOrderSubmission)
+            if (!CanExecute)
             {
                 Print("{0} logged only: order submission is disabled.", signalKey);
                 return;
@@ -1051,6 +1063,12 @@ namespace cAlgo.Robots
                 return;
             }
 
+            if (!IsBacktesting && (Positions.Any(p => p.SymbolName == SymbolName) ||
+                PendingOrders.Any(o => o.SymbolName == SymbolName)))
+            {
+                Print("{0} skipped: existing symbol exposure.", signalKey);
+                return;
+            }
             var botPositions = Positions.FindAll(Label, SymbolName);
             if (ExitMethod == "opposite_signal")
             {
@@ -1147,12 +1165,22 @@ namespace cAlgo.Robots
                 structureTargetPips = rewardPips;
             }
 
-            double rawVolume = riskBudget / (riskPerUnit + commissionPerUnit);
-            double volume = Symbol.NormalizeVolumeInUnits(rawVolume, RoundingMode.Down);
-            if (volume < Symbol.VolumeInUnitsMin || volume > Symbol.VolumeInUnitsMax)
+            double totalRiskPerUnit = riskPerUnit + commissionPerUnit;
+            double rawVolume = riskBudget / totalRiskPerUnit;
+            // NormalizeVolumeInUnits can clamp a sub-minimum request upward even with Down.
+            if (!(riskBudget > 0 && totalRiskPerUnit > 0 && rawVolume >= Symbol.VolumeInUnitsMin)
+                || double.IsInfinity(rawVolume))
             {
-                Print("{0} skipped: calculated volume {1} outside cTrader min/max [{2}, {3}].",
-                    signalKey, volume, Symbol.VolumeInUnitsMin, Symbol.VolumeInUnitsMax);
+                Print("{0} skipped: raw volume {1} invalid or below minimum {2}, risk budget {3}.",
+                    signalKey, rawVolume, Symbol.VolumeInUnitsMin, riskBudget);
+                return;
+            }
+            double volume = Symbol.NormalizeVolumeInUnits(rawVolume, RoundingMode.Down);
+            if (!(volume >= Symbol.VolumeInUnitsMin && volume <= Symbol.VolumeInUnitsMax &&
+                volume <= rawVolume && volume * totalRiskPerUnit <= riskBudget))
+            {
+                Print("{0} skipped: normalized volume {1} violates broker limits or risk budget {2}.",
+                    signalKey, volume, riskBudget);
                 return;
             }
 
@@ -1164,7 +1192,9 @@ namespace cAlgo.Robots
             Print(
                 "{0} order attempt: {1}, volume={2}, reference={3}, stop={4}, risk budget={5} {6}.",
                 signalKey, tradeType, volume, referenceEntry, stopPrice, riskBudget, Account.Asset.Name);
-            TradeResult order = targetPrice.HasValue
+            if (!CanExecute)
+                return;
+            TradeResult order = targetPrice.HasValue || !IsBacktesting
                 ? ExecuteMarketRangeOrder(tradeType, SymbolName, volume, EstimatedSlippagePips,
                     referenceEntry, Label, stopLossPips, takeProfitPips, signalKey)
                 : ExecuteMarketOrder(tradeType, SymbolName, volume, Label, stopLossPips,
