@@ -537,3 +537,30 @@ def test_time_stop_executes_at_next_bar_open_after_hold_limit():
     assert trades.iloc[0]["exit_reason"] == "TIME_STOP"
     assert trades.iloc[0]["exit_time"] == bars.index[2]
     assert trades.iloc[0]["exit_price"] == pytest.approx(bars.iloc[2]["open"])
+
+@pytest.mark.parametrize("direction", ["long", "short"])
+@pytest.mark.parametrize("finish", ["protected", "wick", "gap"])
+def test_profit_protection_needs_completed_close(direction, finish):
+    sign = 1 if direction == "long" else -1
+    rows = [(10,10,10,10), (10,11.5,9.8,10.8 if finish=="wick" else 11.2),
+            (9.6 if finish=="gap" else 11.2,11.3,9.4,10.1)]
+    if sign < 0:
+        rows = [(20-o,20-l,20-h,20-c) for o,h,l,c in rows]
+    bars = frame(rows)
+    signal = dict(setup_id="T", direction=direction, signal_index=0, signal_time=bars.index[0],
+                  entry_index=1, swing_index=0, bounce_index=0, zone_bottom=9, zone_top=11,
+                  ema=10, atr=1, confirmation_open=10, confirmation_close=10,
+                  confirmation_high=10, confirmation_low=10)
+    config = RetestConfig(stop_buffer_atr=0, protect_after_one_r=True)
+    execution = ExecutionConfig(minimum_volume=1, volume_step=1, full_spread_pips=0,
+                                slippage_price_per_fill=0, commission_percent_per_side=0)
+    trades, _, _ = backtest_signals(bars, [signal], config, execution)
+    trade = trades.iloc[0]
+    assert trade.initial_stop_price == 10-sign
+    if finish == "wick":
+        assert trade.exit_reason == "OPEN_AT_DATA_END"
+        assert trade.stop_price == trade.initial_stop_price
+    else:
+        assert trade.stop_price == 10+sign*.25
+        assert trade.exit_time == bars.index[2]
+        assert trade.exit_price == pytest.approx(10+sign*(-.4 if finish=="gap" else .25))

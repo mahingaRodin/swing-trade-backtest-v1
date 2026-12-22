@@ -38,6 +38,7 @@ class RetestConfig:
     exit_method: str = "fixed_r"
     target_r: float = 2.0
     maximum_hold_bars: int = 60
+    protect_after_one_r: bool = False
 
     def validate(self) -> None:
         positive = {
@@ -708,6 +709,7 @@ def backtest_signals(
                 "entry_index": index,
                 "entry_time": timestamp,
                 "entry_fill": entry_fill,
+                "initial_stop": stop,
                 "stop": stop,
                 "target": target,
                 "risk_budget": risk_budget,
@@ -748,6 +750,13 @@ def backtest_signals(
                 active.remove(position)
             elif position["bars_held"] >= strategy.maximum_hold_bars:
                 position["time_stop_pending"] = True
+            elif strategy.protect_after_one_r:
+                # Only a completed close can arm the new stop for the following bar.
+                sign = 1 if position["direction"] == "long" else -1
+                entry = position["entry_fill"]
+                initial_r = abs(entry - position["initial_stop"])
+                if sign * (float(bar["close"]) - entry) - half_spread >= initial_r:
+                    position["stop"] = entry + sign * 0.25 * initial_r
 
         mark = equity_at(float(bar["close"]))
         equity_rows.append({
@@ -855,6 +864,7 @@ def _trade_row(
         "entry_time": position["entry_time"],
         "entry_price": position["entry_fill"],
         "stop_price": position["stop"],
+        "initial_stop_price": position["initial_stop"],
         "target_price": position["target"],
         "exit_time": close_time if close_time is not None else pd.NaT,
         "mark_time": timestamp,

@@ -1,0 +1,17 @@
+symbol: BRENT
+aliases: [BRENT, UKOIL, XBRUSD]
+asset: oil_unverified
+base: BRENT
+quote: USD
+account: USD
+broker_verified: false
+contract_size: null
+minimum_volume: null
+increment: null
+maximum_volume: null
+minimum_stop: null
+financing: null
+holidays: null
+rollover: unverified
+sessions: null
+scenario: null

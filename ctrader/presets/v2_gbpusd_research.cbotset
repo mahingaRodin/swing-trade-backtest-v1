@@ -1,0 +1,12 @@
+{
+  "Chart": {
+    "Symbol": "GBPUSD",
+    "Period": "m15"
+  },
+  "Parameters": {
+    "ExpectedSymbol": "GBPUSD",
+    "Swing": "false",
+    "TesterOrders": "false",
+    "Trail": "false"
+  }
+}

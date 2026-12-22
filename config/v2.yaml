@@ -1,0 +1,19 @@
+capital: 150
+risk: 0.005
+reduced: 0.0025
+daily: 0.015
+weekly: 0.03
+drawdown: 0.05
+cooldown_hours: 24
+start: '2020-01-01'
+end: '2026-01-01'
+seed: 407
+entry_hours_utc: [6, 18]
+flatten_hour_utc: 20
+event_buffer_minutes: 30
+stop_atr: 1.5
+reward_r: 2
+channel: 20
+trend_efficiency: 0.35
+range_efficiency: 0.22
+

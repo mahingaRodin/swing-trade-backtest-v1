@@ -1,0 +1,12 @@
+{
+  "Chart": {
+    "Symbol": "EURUSD",
+    "Period": "m15"
+  },
+  "Parameters": {
+    "ExpectedSymbol": "EURUSD",
+    "Swing": "false",
+    "TesterOrders": "false",
+    "Trail": "false"
+  }
+}

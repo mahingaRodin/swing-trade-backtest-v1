@@ -1,0 +1,28 @@
+symbol: GBPUSD
+aliases: [GBPUSD]
+asset: fx
+base: GBP
+quote: USD
+account: USD
+broker_verified: false
+contract_size: null
+minimum_volume: 1000
+increment: 1000
+maximum_volume: null
+minimum_stop: null
+financing: null
+holidays: null
+rollover: flat_before_roll
+sessions: null
+scenario: 
+  tick: 0.00001
+  tick_usd_per_unit: 0.00001
+  pip: 0.0001
+  spread: lagged_minute
+  max_spread: 0.00015
+  slip: 0.00002
+  commission: 0.00003
+  margin_rate: 0.03333333333333333
+  max_cost_fraction: 0.35
+  min_stop: 0.00010
+  max_atr_percentile: 0.98

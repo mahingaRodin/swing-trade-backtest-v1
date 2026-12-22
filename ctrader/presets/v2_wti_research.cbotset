@@ -1,0 +1,12 @@
+{
+  "Chart": {
+    "Symbol": "WTI",
+    "Period": "m15"
+  },
+  "Parameters": {
+    "ExpectedSymbol": "WTI",
+    "Swing": "false",
+    "TesterOrders": "false",
+    "Trail": "false"
+  }
+}
